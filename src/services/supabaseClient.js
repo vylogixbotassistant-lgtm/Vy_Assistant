@@ -1,12 +1,12 @@
 import 'dotenv/config';
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = process.env.Supabase_URL;
-const supabaseSecretKey = process.env.Supabase_Secret_keys;
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseSecretKey = process.env.SUPABASE_SECRET_KEYS;
 
 if (!supabaseUrl || !supabaseSecretKey) {
   throw new Error(
-    'Supabase_URL dan Supabase_Secret_keys wajib dikonfigurasi di environment variables.'
+    'SUPABASE_URL dan SUPABASE_SECRET_KEYS wajib dikonfigurasi di environment variables.'
   );
 }
 
