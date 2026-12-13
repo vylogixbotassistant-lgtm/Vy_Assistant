@@ -3,19 +3,31 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
+  extractGoogleResourceId,
+  getAccountTag,
+  isAccountConfigured,
+  normalizeGoogleAccount,
+  runWithAccountFallback,
+} from './googleAuth.js';
+import {
   appendSheetRow,
+  checkSheetAccess,
   createSheetTab,
+  createSpreadsheet,
   deleteSheetRow,
   listSheetTabs,
   readSheetRows,
   updateSheetRow,
 } from './googleSheets.js';
 import {
+  checkDriveAccess,
+  createDriveFolder,
   downloadDriveFileBuffer,
   readDriveFileContent,
   renameDriveFile,
   searchDriveFiles,
   searchMemberDriveFiles,
+  shareDriveResource,
   trashDriveFile,
   uploadDriveFileBuffer,
 } from './googleDrive.js';
@@ -42,11 +54,6 @@ const MAX_TOOL_ITERATIONS = 8;
 const MAX_INLINE_MEDIA_BYTES = 18 * 1024 * 1024;
 const RETRY_DELAYS_MS = [1200, 2500];
 
-/**
- * Checks whether a Gemini API error is a transient overload/rate-limit failure safe to retry.
- * @param {any} error
- * @returns {boolean}
- */
 function isTransientGeminiError(error) {
   const status = Number(error?.status || error?.code || 0);
   if (status === 429 || status === 500 || status === 503) return true;
@@ -54,11 +61,6 @@ function isTransientGeminiError(error) {
   return /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded/i.test(msg);
 }
 
-/**
- * Calls `ai.models.generateContent` with short exponential backoff on transient 503/429 spikes.
- * @param {object} params
- * @returns {Promise<any>}
- */
 async function generateContentWithRetry(params) {
   let lastError;
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
@@ -82,10 +84,6 @@ async function generateContentWithRetry(params) {
 
 let groupLister = null;
 
-/**
- * Registers a callback used by `list_joined_groups` to fetch WhatsApp groups the bot joined.
- * @param {() => Promise<Array<{ jid: string, subject: string, participantsCount: number }>>} listerFn
- */
 export function setGroupLister(listerFn) {
   groupLister = typeof listerFn === 'function' ? listerFn : null;
 }
@@ -130,6 +128,19 @@ const FACT_TOOL = {
   },
 };
 
+const ACCOUNT_PARAM = {
+  type: Type.STRING,
+  enum: ['acc1', 'acc2'],
+  description:
+    "Target akun Google: 'acc1' untuk Akun Utama (400 GB), 'acc2' untuk Akun Kedua (5 GB).",
+};
+
+const SPREADSHEET_ID_PARAM = {
+  type: Type.STRING,
+  description:
+    'Opsional: ID atau URL Google Sheets jika user mengirim link/ID spesifik di chat. Kosongkan untuk memakai sheet default milik akun.',
+};
+
 const SHEET_TOOLS = [
   {
     name: 'append_sheet_row',
@@ -149,6 +160,8 @@ const SHEET_TOOLS = [
           description:
             'Daftar nilai tiap kolom dalam 1 baris secara berurutan sebagai array of strings.',
         },
+        spreadsheetId: SPREADSHEET_ID_PARAM,
+        account: ACCOUNT_PARAM,
       },
       required: ['tabName', 'values'],
     },
@@ -164,6 +177,8 @@ const SHEET_TOOLS = [
           type: Type.STRING,
           description: 'Range A1 notation yang ingin dibaca, contoh: "Keuangan!A1:E50".',
         },
+        spreadsheetId: SPREADSHEET_ID_PARAM,
+        account: ACCOUNT_PARAM,
       },
       required: ['range'],
     },
@@ -183,6 +198,8 @@ const SHEET_TOOLS = [
           type: Type.INTEGER,
           description: 'Nomor baris 1-indexed yang akan dihapus (wajib >= 2 agar header aman).',
         },
+        spreadsheetId: SPREADSHEET_ID_PARAM,
+        account: ACCOUNT_PARAM,
       },
       required: ['tabName', 'rowNumber'],
     },
@@ -208,8 +225,47 @@ const SHEET_TOOLS = [
           description:
             'Daftar nilai kolom pengganti untuk baris tersebut secara berurutan sebagai array of strings.',
         },
+        spreadsheetId: SPREADSHEET_ID_PARAM,
+        account: ACCOUNT_PARAM,
       },
       required: ['tabName', 'rowNumber', 'values'],
+    },
+  },
+  {
+    name: 'create_spreadsheet',
+    description:
+      'Membuat file Google Spreadsheet baru di akun Google tertentu (acc1 = 400 GB, acc2 = 5 GB) beserta daftar nama tab awal jika diminta.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: 'Judul file Google Spreadsheet baru.',
+        },
+        tab_names: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'Daftar nama tab awal opsional, misal ["Proyek", "Biaya"].',
+        },
+        account: ACCOUNT_PARAM,
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'check_google_access',
+    description:
+      'Mengecek status koneksi, email, kuota penyimpanan (400 GB vs 5 GB), dan akses Google Drive serta Google Sheets pada acc1 dan acc2.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        account: ACCOUNT_PARAM,
+        spreadsheetId: SPREADSHEET_ID_PARAM,
+        folderId: {
+          type: Type.STRING,
+          description: 'Opsional: ID atau URL folder Google Drive yang ingin dicek aksesnya.',
+        },
+      },
     },
   },
 ];
@@ -233,8 +289,9 @@ const ADMIN_TOOLS = [
         folder_name_or_id: {
           type: Type.STRING,
           description:
-            'Nama folder baru/existing di dalam Drive Utama (misal "Referensi Artikel") atau Google Drive Folder ID.',
+            'Nama folder baru/existing di dalam Drive (misal "Referensi Artikel") atau Google Drive Folder ID/URL.',
         },
+        account: ACCOUNT_PARAM,
         can_view: {
           type: Type.BOOLEAN,
           description: 'Izinkan melihat, mencari, membaca, dan mengunduh file (default true).',
@@ -295,16 +352,20 @@ const ADMIN_TOOLS = [
   },
   {
     name: 'list_sheet_tabs',
-    description: 'Membaca daftar seluruh nama tab/sheet yang ada di dalam MAIN_SHEET_ID.',
+    description:
+      'Membaca daftar seluruh nama tab/sheet pada Google Spreadsheet default akun atau ID/URL spesifik.',
     parameters: {
       type: Type.OBJECT,
-      properties: {},
+      properties: {
+        spreadsheetId: SPREADSHEET_ID_PARAM,
+        account: ACCOUNT_PARAM,
+      },
     },
   },
   {
     name: 'create_sheet_tab',
     description:
-      'Membuat tab/sheet baru di dalam MAIN_SHEET_ID dan mengisi baris header pertama.',
+      'Membuat tab/sheet baru pada Google Spreadsheet dan mengisi baris header pertama.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -317,6 +378,8 @@ const ADMIN_TOOLS = [
           items: { type: Type.STRING },
           description: 'Daftar judul kolom pada baris pertama tab baru.',
         },
+        spreadsheetId: SPREADSHEET_ID_PARAM,
+        account: ACCOUNT_PARAM,
       },
       required: ['tab_name'],
     },
@@ -338,7 +401,7 @@ function buildDriveTools(isSuperAdmin) {
     {
       name: 'search_drive_files',
       description: isSuperAdmin
-        ? 'Mencari file di Google Drive user (utama, kedua, atau semua) termasuk subfolder berdasarkan kecocokan nama file maupun isi teks file.'
+        ? 'Mencari file di Google Drive pada acc1 (400 GB), acc2 (5 GB), atau otomatis mencari di kedua akun bila parameter account tidak diisi.'
         : 'Mencari file di dalam folder Drive yang diizinkan untuk Anda berdasarkan kecocokan nama atau isi file.',
       parameters: {
         type: Type.OBJECT,
@@ -350,12 +413,11 @@ function buildDriveTools(isSuperAdmin) {
           },
           ...(isSuperAdmin
             ? {
-                driveTarget: {
+                account: ACCOUNT_PARAM,
+                folderId: {
                   type: Type.STRING,
-                  format: 'enum',
-                  enum: ['utama', 'kedua', 'semua'],
                   description:
-                    'Target penyimpanan Drive: "utama", "kedua", atau "semua" (default "semua").',
+                    'Opsional: ID atau URL folder Google Drive spesifik jika user menyebut link/ID folder.',
                 },
               }
             : {}),
@@ -366,14 +428,15 @@ function buildDriveTools(isSuperAdmin) {
     {
       name: 'read_drive_file_content',
       description:
-        'Mengintip dan membaca isi file di Google Drive berdasarkan fileId (Google Docs, Sheets, teks/CSV/JSON, PDF, gambar).',
+        'Mengintip dan membaca isi file di Google Drive berdasarkan fileId atau URL file (Google Docs, Sheets, teks/CSV/JSON, PDF, gambar).',
       parameters: {
         type: Type.OBJECT,
         properties: {
           fileId: {
             type: Type.STRING,
-            description: 'ID file Google Drive dari hasil search_drive_files.',
+            description: 'ID atau URL file Google Drive.',
           },
+          ...(isSuperAdmin ? { account: ACCOUNT_PARAM } : {}),
         },
         required: ['fileId'],
       },
@@ -381,14 +444,15 @@ function buildDriveTools(isSuperAdmin) {
     {
       name: 'send_drive_file_to_wa',
       description:
-        'Mengunduh file dari Google Drive berdasarkan fileId agar dikirimkan ke chat WhatsApp user.',
+        'Mengunduh file dari Google Drive berdasarkan fileId atau URL agar dikirimkan ke chat WhatsApp user.',
       parameters: {
         type: Type.OBJECT,
         properties: {
           fileId: {
             type: Type.STRING,
-            description: 'ID file Google Drive dari hasil search_drive_files.',
+            description: 'ID atau URL file Google Drive.',
           },
+          ...(isSuperAdmin ? { account: ACCOUNT_PARAM } : {}),
         },
         required: ['fileId'],
       },
@@ -396,7 +460,7 @@ function buildDriveTools(isSuperAdmin) {
     {
       name: 'upload_wa_file_to_drive',
       description:
-        'Mengunggah file, foto, PDF, atau voice note yang dikirim user pada pesan WhatsApp saat ini ke Google Drive. Jika nama asli generik, buat nama file baru yang deskriptif dengan ekstensi asli.',
+        'Mengunggah file, foto, PDF, atau voice note yang dikirim user pada pesan WhatsApp saat ini ke Google Drive (acc1 = 400 GB, acc2 = 5 GB).',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -407,17 +471,16 @@ function buildDriveTools(isSuperAdmin) {
           },
           ...(isSuperAdmin
             ? {
-                driveTarget: {
-                  type: Type.STRING,
-                  format: 'enum',
-                  enum: ['utama', 'kedua'],
-                  description:
-                    'Target Google Drive: "utama" (default 400 GB) atau "kedua" (drive bot 15 GB).',
-                },
+                account: ACCOUNT_PARAM,
                 subfolderName: {
                   type: Type.STRING,
                   description:
-                    'Nama subfolder opsional di dalam drive target. Jika belum ada akan dibuatkan otomatis.',
+                    'Nama subfolder opsional di dalam Drive akun target. Jika belum ada akan dibuatkan otomatis.',
+                },
+                targetFolderId: {
+                  type: Type.STRING,
+                  description:
+                    'Opsional: ID atau URL folder Drive tujuan spesifik jika user memberikan link/ID folder.',
                 },
               }
             : {}),
@@ -427,24 +490,72 @@ function buildDriveTools(isSuperAdmin) {
     },
     {
       name: 'rename_drive_file',
-      description: 'Mengubah nama file Google Drive berdasarkan fileId.',
+      description: 'Mengubah nama file Google Drive berdasarkan fileId atau URL.',
       parameters: {
         type: Type.OBJECT,
         properties: {
           fileId: {
             type: Type.STRING,
-            description: 'ID file Google Drive yang ingin diubah namanya.',
+            description: 'ID atau URL file Google Drive yang ingin diubah namanya.',
           },
           newName: {
             type: Type.STRING,
             description: 'Nama file baru lengkap dengan ekstensi jika ada.',
           },
+          ...(isSuperAdmin ? { account: ACCOUNT_PARAM } : {}),
         },
         required: ['fileId', 'newName'],
       },
     },
     ...(isSuperAdmin
-      ? []
+      ? [
+          {
+            name: 'create_drive_folder',
+            description:
+              'Membuat folder baru di Google Drive pada akun target (acc1 = 400 GB atau acc2 = 5 GB).',
+            parameters: {
+              type: Type.OBJECT,
+              properties: {
+                folderName: {
+                  type: Type.STRING,
+                  description: 'Nama folder baru yang akan dibuat.',
+                },
+                parentFolderId: {
+                  type: Type.STRING,
+                  description:
+                    'Opsional: ID atau URL folder induk. Kosongkan untuk membuat di dalam folder default/root akun.',
+                },
+                account: ACCOUNT_PARAM,
+              },
+              required: ['folderName'],
+            },
+          },
+          {
+            name: 'share_drive_file',
+            description:
+              'Membagikan akses file atau folder Google Drive kepada alamat email tertentu.',
+            parameters: {
+              type: Type.OBJECT,
+              properties: {
+                fileId: {
+                  type: Type.STRING,
+                  description: 'ID atau URL file/folder Google Drive yang akan dibagikan.',
+                },
+                email: {
+                  type: Type.STRING,
+                  description: 'Alamat email Google penerima akses.',
+                },
+                role: {
+                  type: Type.STRING,
+                  enum: ['reader', 'writer', 'commenter'],
+                  description: 'Peran akses: reader (lihat), commenter (komentar), atau writer (edit).',
+                },
+                account: ACCOUNT_PARAM,
+              },
+              required: ['fileId', 'email'],
+            },
+          },
+        ]
       : [
           {
             name: 'delete_drive_file',
@@ -465,11 +576,6 @@ function buildDriveTools(isSuperAdmin) {
   ];
 }
 
-/**
- * Normalizes MIME type by stripping parameters (e.g. "; codecs=opus") for Gemini inlineData.
- * @param {string} mimeType
- * @returns {string}
- */
 function normalizeMimeType(mimeType) {
   return String(mimeType || 'application/octet-stream')
     .split(';')[0]
@@ -477,11 +583,6 @@ function normalizeMimeType(mimeType) {
     .toLowerCase();
 }
 
-/**
- * Checks whether a MIME type can be sent directly to Gemini as inlineData.
- * @param {string} baseMime
- * @returns {boolean}
- */
 function isInlineDataSupported(baseMime) {
   return (
     baseMime.startsWith('image/') ||
@@ -491,13 +592,6 @@ function isInlineDataSupported(baseMime) {
   );
 }
 
-/**
- * Sanitizes targetFileName and guarantees the original extension is preserved.
- * @param {string} requestedName
- * @param {string} originalFileName
- * @param {string} baseMime
- * @returns {string}
- */
 function resolveUploadFileName(requestedName, originalFileName, baseMime) {
   const sanitized = String(requestedName || originalFileName || 'file')
     .replace(/[\\/:*?"<>|]/g, '_')
@@ -510,11 +604,6 @@ function resolveUploadFileName(requestedName, originalFileName, baseMime) {
   return sanitized;
 }
 
-/**
- * Formats isolated 4-layer memory context (facts + daily/weekly/monthly summaries) for System Prompt.
- * @param {{ daily: object[], weekly: object[], monthly: object[], facts: object[] }} memoryCtx
- * @returns {string}
- */
 function formatMemorySection(memoryCtx) {
   const lines = ['Memori Jangka Panjang & Ringkasan Riwayat User Ini:'];
 
@@ -551,14 +640,8 @@ function formatMemorySection(memoryCtx) {
   return lines.join('\n');
 }
 
-/**
- * Returns the active tool declarations permitted for the current role and chat context.
- * @param {{ isSuperAdmin: boolean, isGroup: boolean }} params
- * @returns {Array<object>}
- */
 export function getActiveToolDeclarations({ isSuperAdmin, isGroup }) {
   if (isGroup) {
-    // In public groups, strictly disable Sheets, Admin, group-listing, and personal fact tools.
     return [...buildDriveTools(isSuperAdmin)];
   }
   return isSuperAdmin
@@ -566,13 +649,6 @@ export function getActiveToolDeclarations({ isSuperAdmin, isGroup }) {
     : [...buildDriveTools(false), FACT_TOOL];
 }
 
-/**
- * Builds role-specific system instruction with isolated memory injected (private chats only).
- * @param {object} user
- * @param {object} memoryCtx
- * @param {{ isGroup?: boolean, groupJid?: string|null }} [options]
- * @returns {string}
- */
 export function buildSystemInstruction(user, memoryCtx, { isGroup = false, groupJid = null } = {}) {
   const nowWib = new Intl.DateTimeFormat('id-ID', {
     dateStyle: 'full',
@@ -636,8 +712,8 @@ export function buildSystemInstruction(user, memoryCtx, { isGroup = false, group
       '',
       'Kemampuan Multimodal & Google Drive di Grup:',
       '- Dengarkan Voice Note (audio/*), analisis gambar (image/*) serta dokumen PDF/teks sesuai kebutuhan diskusi grup.',
-      '- Jika pesan terbaru memuat `[STATUS SISTEM LAMPIRAN AKTIF]` dan user meminta simpan/upload ke Drive, LANGSUNG panggil tool `upload_wa_file_to_drive` (abaikan riwayat kegagalan lama di chat sebelumnya).',
-      '- Akses Google Drive tersedia ("utama" sebagai default 400 GB, atau "kedua" bila diminta), namun berhati-hatilah agar tidak menampilkan atau membocorkan file sensitif/pribadi admin tanpa diminta secara eksplisit.',
+      '- Jika pesan terbaru memuat `[STATUS SISTEM LAMPIRAN AKTIF]` dan user meminta simpan/upload ke Drive, LANGSUNG panggil tool `upload_wa_file_to_drive`.',
+      '- Routing Dual-Account Google: `account: "acc1"` ([Akun Utama] 400 GB) untuk kuliah/penelitian/tugas kelompok/catatan utama; `account: "acc2"` ([Akun Kedua] 5 GB) untuk proyek kedua/freelance/cadangan. Selalu sertakan label `[Akun Utama]` atau `[Akun Kedua]` pada balasan sukses Drive.',
       '- JANGAN PERNAH menghapus file Google Drive secara permanen.',
       '- Jangan mengarang isi file, ID file, atau link. Selalu verifikasi melalui tool Drive bila diminta.',
     ].join('\n');
@@ -648,61 +724,40 @@ export function buildSystemInstruction(user, memoryCtx, { isGroup = false, group
     `Waktu saat ini (WIB): ${nowWib} (tanggal ISO: ${todayIso}).`,
     '',
     'Gaya komunikasi:',
-    '- Gunakan Bahasa Indonesia yang santai, adaptif (fleksibel mengikuti panggilan atau nada bicara user seperti Bos/sayang/dll), to-the-point, dan cerdas layaknya rekan kerja teknis yang cekatan.',
+    '- Gunakan Bahasa Indonesia yang santai, adaptif, to-the-point, dan cerdas layaknya rekan kerja teknis yang cekatan.',
     '- Format balasan rapi dan ringkas agar nyaman dibaca di layar WhatsApp.',
-    '- Saat menampilkan hasil pencarian Drive, sertakan nama file beserta fileId secara ringkas bila user mungkin menindaklanjutinya.',
+    '- Saat menampilkan hasil pencarian Drive, sertakan nama file beserta fileId dan label akunnya.',
+    '- WAJIB: Pada setiap balasan sukses untuk aksi Google Drive atau Google Sheets, sertakan label singkat akun yang dipakai (`[Akun Utama]` untuk 400 GB atau `[Akun Kedua]` untuk 5 GB) sesuai `accountTag` hasil tool.',
     '',
     'Kemampuan Multimodal (Voice Note, Foto/Vision, PDF/Dokumen):',
-    '- Voice Note (audio/*): Dengarkan langsung isi audio/VN yang dikirim user dan langsung jalankan perintah di dalamnya atau tanggapi isinya secara natural.',
-    '- Foto/Vision & PDF: Analisis gambar (struk belanja, nota, catatan, screenshot) maupun isi PDF/teks secara langsung. Jika diminta mencatat transaksi dari foto struk, ekstrak item, tanggal, nominal/totalnya secara akurat lalu simpan ke Google Sheets.',
+    '- Voice Note (audio/*): Dengarkan langsung isi audio/VN yang dikirim user dan langsung jalankan perintah di dalamnya.',
+    '- Foto/Vision & PDF: Analisis gambar (struk belanja, nota, catatan, screenshot) maupun isi PDF/teks secara langsung.',
     '',
-    'Arsitektur Dual-Drive Google Drive:',
-    '- "utama": Drive akun utama user berkapasitas besar (400 GB). Gunakan "utama" sebagai default jika user tidak menyebut pilihan drive saat menyimpan/upload file.',
-    '- "kedua": Drive akun bot berkapasitas 15 GB. Gunakan "kedua" hanya jika user secara eksplisit meminta simpan atau cari di "drive kedua", "drive bot", atau "drive cadangan".',
-    '- Saat mencari file tanpa spesifikasi drive dari user, gunakan driveTarget "semua" agar pencarian mencakup kedua drive.',
+    'Dual-Account Google Router (`acc1` = 400 GB dan `acc2` = 5 GB):',
+    '- `acc1` ([Akun Utama] - kapasitas 400 GB): Gunakan saat user menyebut "akun utama", "akun 1", "400 gb", atau sebagai default untuk kuliah, penelitian, jadwal, dan catatan utama.',
+    '- `acc2` ([Akun Kedua] - kapasitas 5 GB): Gunakan saat user menyebut "akun kedua", "akun 2", "5 gb", "akun baru", "cadangan", atau proyek freelance/sekunder.',
+    '- Pencarian Lintas Akun: Saat user meminta mencari file (`search_drive_files`) tanpa menyebut akun spesifik, kosongkan parameter `account` agar sistem otomatis mencari di KEDUA Drive (`acc1` dan `acc2`) sekaligus.',
+    '- Jangan mengulang alasan error lama dari riwayat chat sebelumnya jika kredensial OAuth2 sudah diperbarui—selalu jalankan tool langsung untuk memverifikasi kondisi terbaru.',
+    '- URL/ID Dinamis: Jika user mengirim URL atau ID Google Sheets / Google Drive langsung di chat, kirimkan URL/ID tersebut langsung ke parameter `spreadsheetId`, `fileId`, `folderId`, atau `parentFolderId`.',
     '',
     'Aturan Auto-Rename saat Upload (upload_wa_file_to_drive):',
-    '- Jika pesan terbaru memuat `[STATUS SISTEM LAMPIRAN AKTIF]`, file fisik BENAR-BENAR TERLAMPIR dan siap diunggah. Jika user meminta simpan/upload file tersebut ke Google Drive, LANGSUNG panggil tool `upload_wa_file_to_drive` sekarang (jangan pernah mengklaim tidak ada file fisik dan abaikan catatan gagal upload di riwayat chat lama).',
-    '- Jika user tidak menentukan nama file secara eksplisit dan nama file bawaan WhatsApp bersifat generik (seperti "IMG-...", "AUD-...", "PTT-...", atau "Document"), buatkan nama file baru yang rapi, deskriptif sesuai isi/konteks media, dan pertahankan ekstensi aslinya (contoh: "Struk_Belanja_2026-12-13.jpg" atau "Catatan_Rapat.pdf").',
+    '- Jika pesan terbaru memuat `[STATUS SISTEM LAMPIRAN AKTIF]`, file fisik BENAR-BENAR TERLAMPIR dan siap diunggah. Jika user meminta simpan/upload file tersebut ke Google Drive, LANGSUNG panggil tool `upload_wa_file_to_drive` sekarang.',
+    '- Jika user tidak menentukan nama file secara eksplisit dan nama file bawaan WhatsApp bersifat generik (seperti "IMG-...", "AUD-...", "PTT-...", atau "Document"), buatkan nama file baru yang rapi, deskriptif sesuai isi/konteks media, dan pertahankan ekstensi aslinya.',
     '',
     'Manajemen Memori, Sheets, Drive, Grup, dan Akses Tamu (Admin Tools):',
-    '- Gunakan save_user_fact jika user menyampaikan fakta pribadi jangka panjang yang penting (misal preferensi, rekening, target, atau kebiasaan).',
-    '- Sebelum memanggil delete_sheet_row atau update_sheet_row, SELALU panggil read_sheet_rows terlebih dahulu untuk memastikan nomor baris (Row X) yang tepat.',
-    '- Gunakan list_sheet_tabs / create_sheet_tab saat user menanyakan daftar tab atau meminta membuat tab baru beserta header kolomnya.',
+    '- Gunakan save_user_fact jika user menyampaikan fakta pribadi jangka panjang yang penting.',
+    '- Sebelum memanggil delete_sheet_row atau update_sheet_row, SELALU panggil read_sheet_rows terlebih dahulu.',
+    '- Gunakan list_sheet_tabs / create_sheet_tab / create_spreadsheet / check_google_access untuk mengelola tab, membuat spreadsheet baru, atau mengecek status & kuota kedua akun Google.',
+    '- Gunakan create_drive_folder dan share_drive_file bila user meminta membuat folder baru atau membagikan akses file/folder Drive ke email tertentu.',
     '- Gunakan grant_member_access, revoke_member_access, lockdown_all_members, dan list_members_and_logs untuk mengelola akses WhatsApp member/tamu ke folder Drive tertentu.',
     '- Gunakan list_joined_groups bila admin meminta daftar nama grup dan Group JID (@g.us) tempat bot tergabung.',
-    '- JANGAN PERNAH menghapus file Google Drive secara permanen. Jika diminta menghapus file Drive permanen, tolak dengan sopan dan sarankan hapus manual lewat Google Drive.',
-    '- Selalu minta konfirmasi sebelum menimpa/menghapus data penting bila instruksi masih ambigu.',
+    '- JANGAN PERNAH menghapus file Google Drive secara permanen.',
     '- Jangan mengarang isi file, ID file, link, log, atau isi Google Sheet. Selalu verifikasi melalui tool.',
     '',
     memoryBlock,
   ].join('\n');
 }
 
-/**
- * Resolves super_admin drive folder targets.
- * @param {'utama'|'kedua'|'semua'} driveTarget
- * @returns {Array<{ label: string, folderId: string }>}
- */
-function resolveSuperAdminDriveTargets(driveTarget = 'semua') {
-  const utamaId = process.env.MAIN_DRIVE_FOLDER_ID;
-  const keduaId = process.env.SECONDARY_DRIVE_FOLDER_ID;
-
-  if (driveTarget === 'utama') {
-    return utamaId ? [{ label: 'utama', folderId: utamaId }] : [];
-  }
-  if (driveTarget === 'kedua') {
-    return keduaId ? [{ label: 'kedua', folderId: keduaId }] : [];
-  }
-  return [
-    ...(utamaId ? [{ label: 'utama', folderId: utamaId }] : []),
-    ...(keduaId ? [{ label: 'kedua', folderId: keduaId }] : []),
-  ];
-}
-
-/**
- * Executes a single tool call while enforcing RBAC and member Hard Sandbox at the code level.
- */
 async function executeToolCall({
   name,
   args = {},
@@ -713,26 +768,46 @@ async function executeToolCall({
   binaryFollowUpParts,
 }) {
   const isSuperAdmin = user.role === 'super_admin';
-  const mainSheetId = process.env.MAIN_SHEET_ID;
+  const hasExplicitAccount = Boolean(args.account && String(args.account).trim());
+  const requestedAccount = normalizeGoogleAccount(args.account || 'acc1');
+  const explicitSpreadsheetId = args.spreadsheetId
+    ? extractGoogleResourceId(args.spreadsheetId)
+    : null;
 
   try {
-    // Hard RBAC & Group Privacy guards before switch
     const superAdminOnlyTools = new Set([
       'append_sheet_row',
       'read_sheet_rows',
       'delete_sheet_row',
       'update_sheet_row',
+      'create_spreadsheet',
+      'check_google_access',
       'grant_member_access',
       'revoke_member_access',
       'lockdown_all_members',
       'list_members_and_logs',
       'list_sheet_tabs',
       'create_sheet_tab',
+      'create_drive_folder',
+      'share_drive_file',
       'list_joined_groups',
     ]);
 
     const groupDisabledTools = new Set([
-      ...superAdminOnlyTools,
+      'append_sheet_row',
+      'read_sheet_rows',
+      'delete_sheet_row',
+      'update_sheet_row',
+      'create_spreadsheet',
+      'check_google_access',
+      'grant_member_access',
+      'revoke_member_access',
+      'lockdown_all_members',
+      'list_members_and_logs',
+      'list_sheet_tabs',
+      'create_sheet_tab',
+      'share_drive_file',
+      'list_joined_groups',
       'save_user_fact',
     ]);
 
@@ -757,22 +832,29 @@ async function executeToolCall({
     }
 
     switch (name) {
-      // --- Shared Memory Tool (strictly scoped to caller's phone_number) ---
       case 'save_user_fact': {
         const saved = await saveUserFact(user.phone_number, args.fact_key, args.fact_value);
         return { success: true, saved };
       }
 
-      // --- Sheets Tools (super_admin only) ---
       case 'append_sheet_row': {
-        const result = await appendSheetRow(mainSheetId, args.tabName, args.values);
-        return { success: true, ...result };
+        const { result, usedAccount, accountTag, fallbackUsed } = await runWithAccountFallback(
+          requestedAccount,
+          (acct) => appendSheetRow(explicitSpreadsheetId, args.tabName, args.values, acct)
+        );
+        return { success: true, account: usedAccount, accountTag, fallbackUsed, ...result };
       }
 
       case 'read_sheet_rows': {
-        const rows = await readSheetRows(mainSheetId, args.range);
+        const { result: rows, usedAccount, accountTag, fallbackUsed } =
+          await runWithAccountFallback(requestedAccount, (acct) =>
+            readSheetRows(explicitSpreadsheetId, args.range, acct)
+          );
         return {
           success: true,
+          account: usedAccount,
+          accountTag,
+          fallbackUsed,
           range: args.range,
           totalRows: rows.length,
           rows,
@@ -780,26 +862,95 @@ async function executeToolCall({
       }
 
       case 'delete_sheet_row': {
-        const result = await deleteSheetRow(mainSheetId, args.tabName, args.rowNumber);
-        return { success: true, ...result };
+        const { result, usedAccount, accountTag, fallbackUsed } = await runWithAccountFallback(
+          requestedAccount,
+          (acct) => deleteSheetRow(explicitSpreadsheetId, args.tabName, args.rowNumber, acct)
+        );
+        return { success: true, account: usedAccount, accountTag, fallbackUsed, ...result };
       }
 
       case 'update_sheet_row': {
-        const result = await updateSheetRow(mainSheetId, args.tabName, args.rowNumber, args.values);
-        return { success: true, ...result };
+        const { result, usedAccount, accountTag, fallbackUsed } = await runWithAccountFallback(
+          requestedAccount,
+          (acct) =>
+            updateSheetRow(explicitSpreadsheetId, args.tabName, args.rowNumber, args.values, acct)
+        );
+        return { success: true, account: usedAccount, accountTag, fallbackUsed, ...result };
       }
 
       case 'list_sheet_tabs': {
-        const tabs = await listSheetTabs(mainSheetId);
-        return { success: true, totalTabs: tabs.length, tabs };
+        const { result: tabs, usedAccount, accountTag, fallbackUsed } =
+          await runWithAccountFallback(requestedAccount, (acct) =>
+            listSheetTabs(explicitSpreadsheetId, acct)
+          );
+        return {
+          success: true,
+          account: usedAccount,
+          accountTag,
+          fallbackUsed,
+          totalTabs: tabs.length,
+          tabs,
+        };
       }
 
       case 'create_sheet_tab': {
-        const created = await createSheetTab(mainSheetId, args.tab_name, args.headers_array);
-        return { success: true, ...created };
+        const { result: created, usedAccount, accountTag, fallbackUsed } =
+          await runWithAccountFallback(requestedAccount, (acct) =>
+            createSheetTab(explicitSpreadsheetId, args.tab_name, args.headers_array, acct)
+          );
+        return { success: true, account: usedAccount, accountTag, fallbackUsed, ...created };
       }
 
-      // --- Admin Member Management Tools (super_admin only) ---
+      case 'create_spreadsheet': {
+        const created = await createSpreadsheet(args.title, args.tab_names, requestedAccount);
+        return {
+          success: true,
+          account: requestedAccount,
+          accountTag: getAccountTag(requestedAccount),
+          ...created,
+        };
+      }
+
+      case 'check_google_access': {
+        const accountsToCheck = hasExplicitAccount
+          ? [requestedAccount]
+          : ['acc1', 'acc2'];
+
+        const explicitFolder = args.folderId ? extractGoogleResourceId(args.folderId) : null;
+        const checks = [];
+
+        for (const acct of accountsToCheck) {
+          const entry = {
+            account: acct,
+            accountTag: getAccountTag(acct),
+            configured: isAccountConfigured(acct),
+            drive: null,
+            sheets: null,
+          };
+
+          if (entry.configured) {
+            try {
+              entry.drive = await checkDriveAccess(explicitFolder, acct);
+            } catch (err) {
+              entry.drive = { accessible: false, error: err?.message || String(err) };
+            }
+            try {
+              entry.sheets = await checkSheetAccess(explicitSpreadsheetId, acct);
+            } catch (err) {
+              entry.sheets = { accessible: false, error: err?.message || String(err) };
+            }
+          } else {
+            entry.note =
+              acct === 'acc2'
+                ? 'ACC2_REFRESH_TOKEN belum diisi di .env. Jalankan "node get-token.js acc2" untuk menghubungkan akun 5 GB.'
+                : 'ACC1_REFRESH_TOKEN belum diisi di .env.';
+          }
+          checks.push(entry);
+        }
+
+        return { success: true, checks };
+      }
+
       case 'grant_member_access': {
         const member = await grantMemberAccess(args);
         return { success: true, member };
@@ -835,55 +986,80 @@ async function executeToolCall({
         };
       }
 
-      // --- Drive Tools (dual-drive for super_admin; Hard Sandbox for member) ---
       case 'search_drive_files': {
         if (!isSuperAdmin) {
           await enforceMemberSandbox(user, 'can_view', 'search_drive_files');
           const files = await searchMemberDriveFiles(
             user.allowed_drive_folder_id,
-            args.keyword ?? ''
+            args.keyword ?? '',
+            'acc1'
           );
           return {
             success: true,
+            account: 'acc1',
+            accountTag: '[Akun Utama]',
             folder: user.allowed_drive_folder_name || user.allowed_drive_folder_id,
             totalFound: files.length,
             files,
           };
         }
 
-        const target = args.driveTarget || 'semua';
-        const targets = resolveSuperAdminDriveTargets(target);
-        if (targets.length === 0) {
+        const explicitFolders = args.folderId ? [extractGoogleResourceId(args.folderId)] : null;
+
+        // Jika account tidak disebut secara spesifik & acc2 aktif, cari di kedua Drive secara paralel
+        if (!hasExplicitAccount && !explicitFolders && isAccountConfigured('acc2')) {
+          const [res1, res2] = await Promise.allSettled([
+            searchDriveFiles(null, args.keyword ?? '', 'acc1'),
+            searchDriveFiles(null, args.keyword ?? '', 'acc2'),
+          ]);
+
+          const mergedFiles = [];
+          const errors = {};
+
+          if (res1.status === 'fulfilled') {
+            for (const f of res1.value) {
+              mergedFiles.push({ ...f, account: 'acc1', accountTag: '[Akun Utama]' });
+            }
+          } else {
+            errors.acc1 = res1.reason?.message || String(res1.reason);
+          }
+
+          if (res2.status === 'fulfilled') {
+            for (const f of res2.value) {
+              mergedFiles.push({ ...f, account: 'acc2', accountTag: '[Akun Kedua]' });
+            }
+          } else {
+            errors.acc2 = res2.reason?.message || String(res2.reason);
+          }
+
           return {
-            success: false,
-            error: `Folder ID untuk drive "${target}" belum dikonfigurasi di .env.`,
+            success: true,
+            searchedAccounts: ['acc1', 'acc2'],
+            totalFound: mergedFiles.length,
+            files: mergedFiles.slice(0, 30),
+            ...(Object.keys(errors).length > 0 ? { accountWarnings: errors } : {}),
           };
         }
 
-        const combinedResults = [];
-        for (const item of targets) {
-          const files = await searchDriveFiles([item.folderId], args.keyword ?? '');
-          for (const file of files) {
-            combinedResults.push({ ...file, drive: item.label });
-          }
-        }
+        const { result: files, usedAccount, accountTag, fallbackUsed } =
+          await runWithAccountFallback(requestedAccount, (acct) =>
+            searchDriveFiles(explicitFolders, args.keyword ?? '', acct)
+          );
 
         return {
           success: true,
-          driveTarget: target,
-          totalFound: combinedResults.length,
-          files: combinedResults,
+          account: usedAccount,
+          accountTag,
+          fallbackUsed,
+          totalFound: files.length,
+          files: files.map((f) => ({ ...f, account: usedAccount, accountTag })),
         };
       }
 
       case 'read_drive_file_content': {
         if (!isSuperAdmin) {
           await enforceMemberSandbox(user, 'can_view', 'download', args.fileId);
-        }
-
-        const fileContent = await readDriveFileContent(args.fileId);
-
-        if (!isSuperAdmin) {
+          const fileContent = await readDriveFileContent(args.fileId, 'acc1');
           await logActivity({
             phoneNumber: user.phone_number,
             userName: user.name,
@@ -892,7 +1068,42 @@ async function executeToolCall({
             status: 'allowed',
             details: 'Membaca/mengintip isi file dari folder sandbox.',
           });
+
+          if (fileContent.isBinary && fileContent.base64Data) {
+            binaryFollowUpParts.push(
+              {
+                text: `[Isi file biner dari read_drive_file_content: "${fileContent.name}" (${fileContent.mimeType})]`,
+              },
+              {
+                inlineData: {
+                  mimeType: fileContent.mimeType,
+                  data: fileContent.base64Data,
+                },
+              }
+            );
+            return {
+              success: true,
+              account: 'acc1',
+              accountTag: '[Akun Utama]',
+              isBinary: true,
+              name: fileContent.name,
+              mimeType: fileContent.mimeType,
+              note: 'File biner (PDF/gambar) telah dilampirkan sebagai inlineData agar dapat dibaca langsung.',
+            };
+          }
+
+          return {
+            success: !fileContent.unsupported,
+            account: 'acc1',
+            accountTag: '[Akun Utama]',
+            ...fileContent,
+          };
         }
+
+        const { result: fileContent, usedAccount, accountTag, fallbackUsed } =
+          await runWithAccountFallback(requestedAccount, (acct) =>
+            readDriveFileContent(args.fileId, acct)
+          );
 
         if (fileContent.isBinary && fileContent.base64Data) {
           binaryFollowUpParts.push(
@@ -909,6 +1120,9 @@ async function executeToolCall({
 
           return {
             success: true,
+            account: usedAccount,
+            accountTag,
+            fallbackUsed,
             isBinary: true,
             name: fileContent.name,
             mimeType: fileContent.mimeType,
@@ -918,6 +1132,9 @@ async function executeToolCall({
 
         return {
           success: !fileContent.unsupported,
+          account: usedAccount,
+          accountTag,
+          fallbackUsed,
           ...fileContent,
         };
       }
@@ -925,12 +1142,8 @@ async function executeToolCall({
       case 'send_drive_file_to_wa': {
         if (!isSuperAdmin) {
           await enforceMemberSandbox(user, 'can_view', 'download', args.fileId);
-        }
-
-        const downloaded = await downloadDriveFileBuffer(args.fileId);
-        filesToSend.push(downloaded);
-
-        if (!isSuperAdmin) {
+          const downloaded = await downloadDriveFileBuffer(args.fileId, 'acc1');
+          filesToSend.push(downloaded);
           await logActivity({
             phoneNumber: user.phone_number,
             userName: user.name,
@@ -939,10 +1152,28 @@ async function executeToolCall({
             status: 'allowed',
             details: `Mengunduh dan mengirim file ke WhatsApp (${downloaded.buffer.length} byte).`,
           });
+          return {
+            success: true,
+            account: 'acc1',
+            accountTag: '[Akun Utama]',
+            queuedForWhatsApp: true,
+            fileName: downloaded.name,
+            mimeType: downloaded.mimeType,
+            sizeBytes: downloaded.buffer.length,
+          };
         }
+
+        const { result: downloaded, usedAccount, accountTag, fallbackUsed } =
+          await runWithAccountFallback(requestedAccount, (acct) =>
+            downloadDriveFileBuffer(args.fileId, acct)
+          );
+        filesToSend.push(downloaded);
 
         return {
           success: true,
+          account: usedAccount,
+          accountTag,
+          fallbackUsed,
           queuedForWhatsApp: true,
           fileName: downloaded.name,
           mimeType: downloaded.mimeType,
@@ -964,12 +1195,13 @@ async function executeToolCall({
 
         if (!isSuperAdmin) {
           await enforceMemberSandbox(user, 'can_upload', 'upload');
-          // Lock upload strictly into user's allowed_drive_folder_id (no subfolder escaping).
           const uploaded = await uploadDriveFileBuffer(
             user.allowed_drive_folder_id,
             finalFileName,
             baseMime,
-            mediaFile.buffer
+            mediaFile.buffer,
+            null,
+            'acc1'
           );
           await logActivity({
             phoneNumber: user.phone_number,
@@ -981,35 +1213,34 @@ async function executeToolCall({
           });
           return {
             success: true,
+            account: 'acc1',
+            accountTag: '[Akun Utama]',
             folder: user.allowed_drive_folder_name || user.allowed_drive_folder_id,
             file: uploaded,
           };
         }
 
-        const driveTarget = args.driveTarget === 'kedua' ? 'kedua' : 'utama';
-        const targetFolderId =
-          driveTarget === 'kedua'
-            ? process.env.SECONDARY_DRIVE_FOLDER_ID
-            : process.env.MAIN_DRIVE_FOLDER_ID;
+        const explicitTargetFolder = args.targetFolderId
+          ? extractGoogleResourceId(args.targetFolderId)
+          : null;
 
-        if (!targetFolderId) {
-          return {
-            success: false,
-            error: `Folder ID untuk drive "${driveTarget}" belum dikonfigurasi.`,
-          };
-        }
-
-        const uploaded = await uploadDriveFileBuffer(
-          targetFolderId,
-          finalFileName,
-          baseMime,
-          mediaFile.buffer,
-          args.subfolderName
-        );
+        const { result: uploaded, usedAccount, accountTag, fallbackUsed } =
+          await runWithAccountFallback(requestedAccount, (acct) =>
+            uploadDriveFileBuffer(
+              explicitTargetFolder,
+              finalFileName,
+              baseMime,
+              mediaFile.buffer,
+              args.subfolderName,
+              acct
+            )
+          );
 
         return {
           success: true,
-          driveTarget,
+          account: usedAccount,
+          accountTag,
+          fallbackUsed,
           subfolderName: args.subfolderName || null,
           file: uploaded,
         };
@@ -1018,11 +1249,7 @@ async function executeToolCall({
       case 'rename_drive_file': {
         if (!isSuperAdmin) {
           await enforceMemberSandbox(user, 'can_edit', 'edit', args.fileId);
-        }
-
-        const renamed = await renameDriveFile(args.fileId, args.newName);
-
-        if (!isSuperAdmin) {
+          const renamed = await renameDriveFile(args.fileId, args.newName, 'acc1');
           await logActivity({
             phoneNumber: user.phone_number,
             userName: user.name,
@@ -1031,9 +1258,54 @@ async function executeToolCall({
             status: 'allowed',
             details: `Rename file menjadi "${renamed.name}".`,
           });
+          return {
+            success: true,
+            account: 'acc1',
+            accountTag: '[Akun Utama]',
+            file: renamed,
+          };
         }
 
-        return { success: true, file: renamed };
+        const { result: renamed, usedAccount, accountTag, fallbackUsed } =
+          await runWithAccountFallback(requestedAccount, (acct) =>
+            renameDriveFile(args.fileId, args.newName, acct)
+          );
+
+        return {
+          success: true,
+          account: usedAccount,
+          accountTag,
+          fallbackUsed,
+          file: renamed,
+        };
+      }
+
+      case 'create_drive_folder': {
+        const { result: folder, usedAccount, accountTag, fallbackUsed } =
+          await runWithAccountFallback(requestedAccount, (acct) =>
+            createDriveFolder(args.folderName, args.parentFolderId || null, acct)
+          );
+        return {
+          success: true,
+          account: usedAccount,
+          accountTag,
+          fallbackUsed,
+          folder,
+        };
+      }
+
+      case 'share_drive_file': {
+        const { result: shareInfo, usedAccount, accountTag, fallbackUsed } =
+          await runWithAccountFallback(requestedAccount, (acct) =>
+            shareDriveResource(args.fileId, args.email, args.role || 'reader', acct)
+          );
+        return {
+          success: true,
+          account: usedAccount,
+          accountTag,
+          fallbackUsed,
+          shareInfo,
+        };
       }
 
       case 'delete_drive_file': {
@@ -1046,7 +1318,7 @@ async function executeToolCall({
         }
 
         await enforceMemberSandbox(user, 'can_delete', 'delete', args.fileId);
-        const trashed = await trashDriveFile(args.fileId);
+        const trashed = await trashDriveFile(args.fileId, 'acc1');
 
         await logActivity({
           phoneNumber: user.phone_number,
@@ -1057,7 +1329,12 @@ async function executeToolCall({
           details: 'Memindahkan file sandbox ke trash.',
         });
 
-        return { success: true, file: trashed };
+        return {
+          success: true,
+          account: 'acc1',
+          accountTag: '[Akun Utama]',
+          file: trashed,
+        };
       }
 
       default:
@@ -1071,17 +1348,6 @@ async function executeToolCall({
   }
 }
 
-/**
- * Processes an incoming message for an authorized user with isolated 4-layer Supabase memory
- * (or isolated group-only daily memory when in a WhatsApp group) and role-separated Function Calling tools.
- * @param {object} params
- * @param {object} params.user - Authenticated user record from `bot_users`
- * @param {string} params.userText
- * @param {{ buffer: Buffer, mimeType: string, originalFileName?: string, fileName?: string }|null} [params.mediaFile]
- * @param {boolean} [params.isGroup=false]
- * @param {string|null} [params.groupJid=null]
- * @returns {Promise<{ replyText: string, filesToSend: Array<{ buffer: Buffer, name: string, mimeType: string }> }>}
- */
 export async function processUserMessage({
   user,
   userText,
@@ -1101,10 +1367,8 @@ export async function processUserMessage({
   let memoryCtx = { daily: [], weekly: [], monthly: [], facts: [] };
 
   if (isGroup) {
-    // Privacy isolation: in group chat, NEVER load memory_summaries, user_facts, or super_admin private history.
     todayHistory = await getTodayChatHistory(memoryKey, GROUP_CHAT_LIMIT);
   } else {
-    // Trigger hierarchical memory compaction if needed (no-op once per WIB day per user)
     await ensureMemoryCompaction(phoneNumber);
     [todayHistory, memoryCtx] = await Promise.all([
       getTodayChatHistory(phoneNumber),
@@ -1244,7 +1508,6 @@ export async function processUserMessage({
         : 'Maaf, permintaanmu belum menghasilkan jawaban akhir. Coba ulangi dengan instruksi lebih spesifik ya.';
   }
 
-  // Persist user & assistant messages into isolated daily chat_messages table (group_<jid> or phone_number)
   await saveChatMessage(memoryKey, 'user', historyUserText);
   await saveChatMessage(memoryKey, 'model', finalReplyText);
 

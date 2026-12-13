@@ -1,13 +1,30 @@
 import { Readable } from 'node:stream';
-import { google } from 'googleapis';
-import { googleDriveAuth } from './googleSheets.js';
+import {
+  extractGoogleResourceId,
+  getGoogleClients,
+} from './googleAuth.js';
 
-const drive = google.drive({ version: 'v3', auth: googleDriveAuth });
+export { extractGoogleResourceId, getGoogleClients };
 
 const MAX_READ_TEXT_CHARS = 15000;
 const MAX_READ_BINARY_BYTES = 15 * 1024 * 1024;
 
 const GOOGLE_EXPORT_MAP = {
+  'application/vnd.google-apps.document': {
+    mimeType: 'text/plain',
+    extension: '.txt',
+  },
+  'application/vnd.google-apps.spreadsheet': {
+    mimeType: 'text/csv',
+    extension: '.csv',
+  },
+  'application/vnd.google-apps.presentation': {
+    mimeType: 'text/plain',
+    extension: '.txt',
+  },
+};
+
+const DOWNLOAD_EXPORT_MAP = {
   'application/vnd.google-apps.document': {
     mimeType: 'application/pdf',
     extension: '.pdf',
@@ -70,17 +87,47 @@ function buildKeywordClause(query) {
 }
 
 /**
- * Fetches metadata (including parents) of a Google Drive file for sandbox and shortcut checks.
- * @param {string} fileId
- * @returns {Promise<{ id: string, name: string, mimeType: string, parents: string[], webViewLink: string, shortcutDetails?: object }>}
+ * Verifies that a folder ID exists and is accessible on the given Drive client; returns null if missing/inaccessible.
+ * @param {import('googleapis').drive_v3.Drive} drive
+ * @param {string|null|undefined} folderId
+ * @returns {Promise<string|null>}
  */
-export async function getDriveFileMetadata(fileId) {
-  if (!fileId || !String(fileId).trim()) {
+async function resolveAccessibleFolderId(drive, folderId) {
+  const cleanId = extractGoogleResourceId(folderId);
+  if (!cleanId) return null;
+  try {
+    const meta = await drive.files.get({
+      fileId: cleanId,
+      fields: 'id, mimeType, trashed',
+      supportsAllDrives: true,
+    });
+    if (
+      meta.data.id &&
+      meta.data.mimeType === 'application/vnd.google-apps.folder' &&
+      !meta.data.trashed
+    ) {
+      return meta.data.id;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches metadata (including parents) of a Google Drive file for sandbox and shortcut checks.
+ * @param {string} fileIdOrUrl
+ * @param {'acc1'|'acc2'} [account='acc1']
+ */
+export async function getDriveFileMetadata(fileIdOrUrl, account = 'acc1') {
+  const fileId = extractGoogleResourceId(fileIdOrUrl);
+  if (!fileId) {
     throw new Error('fileId tidak boleh kosong.');
   }
 
+  const { drive } = getGoogleClients(account);
   const res = await drive.files.get({
-    fileId: String(fileId).trim(),
+    fileId,
     fields: 'id, name, mimeType, parents, webViewLink, shortcutDetails',
     supportsAllDrives: true,
   });
@@ -96,13 +143,61 @@ export async function getDriveFileMetadata(fileId) {
 }
 
 /**
+ * Checks access to a Google Drive folder (or the account's default rootFolderId) and returns Drive quota summary.
+ * @param {string|null} [folderIdOrUrl=null]
+ * @param {'acc1'|'acc2'} [account='acc1']
+ */
+export async function checkDriveAccess(folderIdOrUrl = null, account = 'acc1') {
+  const { drive, rootFolderId, account: resolvedAcc, label, authType } = getGoogleClients(account);
+  const targetFolderId = extractGoogleResourceId(folderIdOrUrl) || rootFolderId || null;
+
+  const aboutRes = await drive.about.get({
+    fields: 'user(emailAddress,displayName),storageQuota(limit,usage)',
+  });
+
+  const limitBytes = Number(aboutRes.data.storageQuota?.limit || 0);
+  const usageBytes = Number(aboutRes.data.storageQuota?.usage || 0);
+  const limitGb = limitBytes > 0 ? `${(limitBytes / 1024 ** 3).toFixed(1)} GB` : 'Unlimited';
+  const usedGb = `${(usageBytes / 1024 ** 3).toFixed(2)} GB`;
+
+  let folderMeta = null;
+  let folderWarning = null;
+  if (targetFolderId) {
+    try {
+      const metaRes = await drive.files.get({
+        fileId: targetFolderId,
+        fields: 'id, name, capabilities(canAddChildren), webViewLink',
+        supportsAllDrives: true,
+      });
+      folderMeta = metaRes.data;
+    } catch (err) {
+      folderWarning = `Default folder ID (${targetFolderId}) tidak ditemukan di akun ini (${err.message}); upload akan otomatis masuk ke Root My Drive.`;
+    }
+  }
+
+  return {
+    accessible: true,
+    account: resolvedAcc,
+    label,
+    authType,
+    userEmail: aboutRes.data.user?.emailAddress || '-',
+    storageSummary: `${usedGb} terpakai dari ${limitGb}`,
+    folderId: folderMeta?.id || null,
+    folderName: folderMeta?.name || 'My Drive (Root)',
+    canAddChildren: folderMeta?.capabilities?.canAddChildren ?? true,
+    ...(folderWarning ? { folderWarning } : {}),
+  };
+}
+
+/**
  * Collects root folder IDs and their descendant subfolder IDs up to a bounded depth.
+ * @param {import('googleapis').drive_v3.Drive} drive
  * @param {string[]} rootFolderIds
  * @param {number} [maxDepth=3]
  * @param {number} [maxFolders=100]
  * @returns {Promise<string[]>}
  */
-async function collectSearchFolderIds(rootFolderIds, maxDepth = 3, maxFolders = 100) {
+async function collectSearchFolderIds(drive, rootFolderIds, maxDepth = 3, maxFolders = 100) {
   const visited = new Set(rootFolderIds);
   let frontier = [...rootFolderIds];
 
@@ -138,20 +233,55 @@ async function collectSearchFolderIds(rootFolderIds, maxDepth = 3, maxFolders = 
 }
 
 /**
- * Searches files inside one or more Google Drive folders (and their subfolders) by filename or full-text content.
- * @param {string[]} folderIdsArray
+ * Searches files across the entire Google Drive of the chosen account, or scoped to `folderIdsArray` when explicitly provided.
+ * @param {string[]|null} folderIdsArray
  * @param {string} query
+ * @param {'acc1'|'acc2'} [account='acc1']
  * @returns {Promise<Array<{ id: string, name: string, mimeType: string, webViewLink: string }>>}
  */
-export async function searchDriveFiles(folderIdsArray, query) {
-  const validFolderIds = [...new Set((folderIdsArray || []).map((id) => id?.trim()).filter(Boolean))];
-  if (validFolderIds.length === 0) {
-    return [];
-  }
+export async function searchDriveFiles(folderIdsArray = null, query = '', account = 'acc1') {
+  const { drive } = getGoogleClients(account);
 
-  const allFolderIds = await collectSearchFolderIds(validFolderIds);
+  const explicitIds = [
+    ...new Set(
+      (Array.isArray(folderIdsArray) ? folderIdsArray : [])
+        .map((id) => extractGoogleResourceId(id))
+        .filter(Boolean)
+    ),
+  ];
+
   const keywordClause = buildKeywordClause(query);
   const foundMap = new Map();
+
+  // Search the entire Drive of this account unless explicit folderIds were requested.
+  if (explicitIds.length === 0) {
+    const qParts = ['trashed = false'];
+    if (keywordClause) {
+      qParts.push(`(${keywordClause})`);
+    }
+    const res = await drive.files.list({
+      q: qParts.join(' and '),
+      fields: 'files(id, name, mimeType, webViewLink, modifiedTime)',
+      orderBy: 'modifiedTime desc',
+      pageSize: 25,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+    });
+    return (res.data.files || []).map((file) => ({
+      id: file.id,
+      name: file.name || 'tanpa-nama',
+      mimeType: file.mimeType || 'application/octet-stream',
+      webViewLink: file.webViewLink || '',
+    }));
+  }
+
+  await drive.files.get({
+    fileId: explicitIds[0],
+    fields: 'id',
+    supportsAllDrives: true,
+  });
+
+  const allFolderIds = await collectSearchFolderIds(drive, explicitIds);
 
   for (let i = 0; i < allFolderIds.length; i += 20) {
     const chunk = allFolderIds.slice(i, i + 20);
@@ -192,14 +322,16 @@ export async function searchDriveFiles(folderIdsArray, query) {
  * Hard-sandboxed Drive search strictly locked to `'allowedFolderId' in parents and trashed = false`.
  * @param {string} allowedFolderId
  * @param {string} query
- * @returns {Promise<Array<{ id: string, name: string, mimeType: string, webViewLink: string }>>}
+ * @param {'acc1'|'acc2'} [account='acc1']
  */
-export async function searchMemberDriveFiles(allowedFolderId, query) {
-  if (!allowedFolderId || !String(allowedFolderId).trim()) {
+export async function searchMemberDriveFiles(allowedFolderId, query, account = 'acc1') {
+  const cleanFolder = extractGoogleResourceId(allowedFolderId);
+  if (!cleanFolder) {
     throw new Error('allowed_drive_folder_id member belum dikonfigurasi.');
   }
 
-  const safeFolder = escapeDriveQuery(String(allowedFolderId).trim());
+  const { drive } = getGoogleClients(account);
+  const safeFolder = escapeDriveQuery(cleanFolder);
   const keywordClause = buildKeywordClause(query);
   const qParts = [`'${safeFolder}' in parents`, 'trashed = false'];
   if (keywordClause) {
@@ -223,11 +355,6 @@ export async function searchMemberDriveFiles(allowedFolderId, query) {
   }));
 }
 
-/**
- * Truncates text content cleanly to MAX_READ_TEXT_CHARS.
- * @param {string} text
- * @returns {{ content: string, truncated: boolean, totalChars: number }}
- */
 function truncateTextContent(text) {
   const fullText = String(text || '');
   const truncated = fullText.length > MAX_READ_TEXT_CHARS;
@@ -240,16 +367,18 @@ function truncateTextContent(text) {
 
 /**
  * Reads a file's text content or returns base64 binary payload (PDF/image) for multimodal inspection.
- * @param {string} fileId
- * @returns {Promise<{ isBinary: boolean, name: string, mimeType: string, content?: string, truncated?: boolean, totalChars?: number, base64Data?: string, unsupported?: boolean, message?: string }>}
+ * @param {string} fileIdOrUrl
+ * @param {'acc1'|'acc2'} [account='acc1']
  */
-export async function readDriveFileContent(fileId) {
-  if (!fileId || !String(fileId).trim()) {
+export async function readDriveFileContent(fileIdOrUrl, account = 'acc1') {
+  const fileId = extractGoogleResourceId(fileIdOrUrl);
+  if (!fileId) {
     throw new Error('fileId tidak boleh kosong.');
   }
 
+  const { drive } = getGoogleClients(account);
   const metaRes = await drive.files.get({
-    fileId: String(fileId).trim(),
+    fileId,
     fields: 'id, name, mimeType, size, shortcutDetails',
     supportsAllDrives: true,
   });
@@ -258,16 +387,17 @@ export async function readDriveFileContent(fileId) {
     metaRes.data;
 
   if (mimeType === 'application/vnd.google-apps.shortcut' && shortcutDetails?.targetId) {
-    return readDriveFileContent(shortcutDetails.targetId);
+    return readDriveFileContent(shortcutDetails.targetId, account);
   }
 
   if (mimeType === 'application/vnd.google-apps.folder') {
     throw new Error(`"${name}" adalah folder, bukan file dokumen.`);
   }
 
-  if (mimeType === 'application/vnd.google-apps.document') {
+  const textExport = GOOGLE_EXPORT_MAP[mimeType];
+  if (textExport) {
     const res = await drive.files.export(
-      { fileId: id, mimeType: 'text/plain' },
+      { fileId: id, mimeType: textExport.mimeType },
       { responseType: 'arraybuffer' }
     );
     const textData = Buffer.from(res.data).toString('utf8');
@@ -275,37 +405,7 @@ export async function readDriveFileContent(fileId) {
       isBinary: false,
       name,
       mimeType,
-      exportedAs: 'text/plain',
-      ...truncateTextContent(textData),
-    };
-  }
-
-  if (mimeType === 'application/vnd.google-apps.spreadsheet') {
-    const res = await drive.files.export(
-      { fileId: id, mimeType: 'text/csv' },
-      { responseType: 'arraybuffer' }
-    );
-    const csvData = Buffer.from(res.data).toString('utf8');
-    return {
-      isBinary: false,
-      name,
-      mimeType,
-      exportedAs: 'text/csv',
-      ...truncateTextContent(csvData),
-    };
-  }
-
-  if (mimeType === 'application/vnd.google-apps.presentation') {
-    const res = await drive.files.export(
-      { fileId: id, mimeType: 'text/plain' },
-      { responseType: 'arraybuffer' }
-    );
-    const textData = Buffer.from(res.data).toString('utf8');
-    return {
-      isBinary: false,
-      name,
-      mimeType,
-      exportedAs: 'text/plain',
+      exportedAs: textExport.mimeType,
       ...truncateTextContent(textData),
     };
   }
@@ -362,32 +462,34 @@ export async function readDriveFileContent(fileId) {
 
 /**
  * Downloads a Google Drive file as a Buffer, exporting native Google Workspace files to PDF/XLSX.
- * @param {string} fileId
+ * @param {string} fileIdOrUrl
+ * @param {'acc1'|'acc2'} [account='acc1']
  * @returns {Promise<{ buffer: Buffer, name: string, mimeType: string }>}
  */
-export async function downloadDriveFileBuffer(fileId) {
-  if (!fileId || !String(fileId).trim()) {
+export async function downloadDriveFileBuffer(fileIdOrUrl, account = 'acc1') {
+  const fileId = extractGoogleResourceId(fileIdOrUrl);
+  if (!fileId) {
     throw new Error('fileId tidak boleh kosong.');
   }
 
+  const { drive } = getGoogleClients(account);
   const metaRes = await drive.files.get({
-    fileId: String(fileId).trim(),
+    fileId,
     fields: 'id, name, mimeType, shortcutDetails',
     supportsAllDrives: true,
   });
 
   const { id, name, mimeType, shortcutDetails } = metaRes.data;
 
-  // Follow shortcut target if the selected item is a Google Drive shortcut.
   if (mimeType === 'application/vnd.google-apps.shortcut' && shortcutDetails?.targetId) {
-    return downloadDriveFileBuffer(shortcutDetails.targetId);
+    return downloadDriveFileBuffer(shortcutDetails.targetId, account);
   }
 
   if (mimeType === 'application/vnd.google-apps.folder') {
     throw new Error(`"${name}" adalah folder, bukan file dokumen.`);
   }
 
-  const exportConfig = GOOGLE_EXPORT_MAP[mimeType];
+  const exportConfig = DOWNLOAD_EXPORT_MAP[mimeType];
   if (exportConfig) {
     const exportRes = await drive.files.export(
       {
@@ -430,16 +532,18 @@ export async function downloadDriveFileBuffer(fileId) {
 }
 
 /**
- * Finds an existing subfolder inside targetFolderId or creates it if missing.
- * @param {string} targetFolderId
- * @param {string} subfolderName
- * @returns {Promise<{ id: string, name: string }>}
+ * Finds an existing subfolder inside parentFolderId (or Drive root if parentFolderId is empty) or creates it.
  */
-async function resolveOrCreateSubfolder(targetFolderId, subfolderName) {
+async function resolveOrCreateSubfolder(drive, parentFolderId, subfolderName) {
   const cleanName = subfolderName.trim();
+  const validParentId = await resolveAccessibleFolderId(drive, parentFolderId);
+  const parentFilter = validParentId
+    ? `'${escapeDriveQuery(validParentId)}' in parents and `
+    : `'root' in parents and `;
+
   const res = await drive.files.list({
-    q: `'${escapeDriveQuery(targetFolderId)}' in parents and mimeType = 'application/vnd.google-apps.folder' and name = '${escapeDriveQuery(cleanName)}' and trashed = false`,
-    fields: 'files(id, name)',
+    q: `${parentFilter}mimeType = 'application/vnd.google-apps.folder' and name = '${escapeDriveQuery(cleanName)}' and trashed = false`,
+    fields: 'files(id, name, webViewLink)',
     pageSize: 5,
     supportsAllDrives: true,
     includeItemsFromAllDrives: true,
@@ -447,16 +551,21 @@ async function resolveOrCreateSubfolder(targetFolderId, subfolderName) {
 
   const existing = res.data.files?.[0];
   if (existing?.id) {
-    return { id: existing.id, name: existing.name || cleanName };
+    return {
+      id: existing.id,
+      name: existing.name || cleanName,
+      webViewLink: existing.webViewLink || '',
+      created: false,
+    };
   }
 
   const created = await drive.files.create({
     requestBody: {
       name: cleanName,
       mimeType: 'application/vnd.google-apps.folder',
-      parents: [targetFolderId],
+      ...(validParentId ? { parents: [validParentId] } : {}),
     },
-    fields: 'id, name',
+    fields: 'id, name, webViewLink',
     supportsAllDrives: true,
   });
 
@@ -464,27 +573,35 @@ async function resolveOrCreateSubfolder(targetFolderId, subfolderName) {
     throw new Error(`Gagal membuat subfolder "${cleanName}" di Google Drive.`);
   }
 
-  return { id: created.data.id, name: created.data.name || cleanName };
+  return {
+    id: created.data.id,
+    name: created.data.name || cleanName,
+    webViewLink: created.data.webViewLink || '',
+    created: true,
+  };
 }
 
 /**
- * Resolves a folder by Drive ID or finds/creates a subfolder inside rootFolderId by name.
- * @param {string} rootFolderId
- * @param {string} folderNameOrId
- * @returns {Promise<{ id: string, name: string }>}
+ * Resolves a folder by Drive ID/URL or finds/creates a subfolder inside rootFolderId by name.
  */
-export async function resolveOrCreateFolderByNameOrId(rootFolderId, folderNameOrId) {
+export async function resolveOrCreateFolderByNameOrId(
+  rootFolderId = null,
+  folderNameOrId,
+  account = 'acc1'
+) {
   const input = String(folderNameOrId || '').trim();
   if (!input) {
     throw new Error('folder_name_or_id tidak boleh kosong.');
   }
 
-  // Check if input looks like an existing Google Drive folder ID.
-  if (/^[A-Za-z0-9_-]{15,}$/.test(input)) {
+  const { drive, rootFolderId: defaultRoot } = getGoogleClients(account);
+  const extractedId = extractGoogleResourceId(input);
+
+  if (/^[A-Za-z0-9_-]{15,}$/.test(extractedId)) {
     try {
       const meta = await drive.files.get({
-        fileId: input,
-        fields: 'id, name, mimeType, trashed',
+        fileId: extractedId,
+        fields: 'id, name, mimeType, trashed, webViewLink',
         supportsAllDrives: true,
       });
       if (
@@ -492,39 +609,89 @@ export async function resolveOrCreateFolderByNameOrId(rootFolderId, folderNameOr
         meta.data.mimeType === 'application/vnd.google-apps.folder' &&
         !meta.data.trashed
       ) {
-        return { id: meta.data.id, name: meta.data.name || input };
+        return {
+          id: meta.data.id,
+          name: meta.data.name || extractedId,
+          webViewLink: meta.data.webViewLink || '',
+        };
       }
     } catch {
-      // Not a valid/accessible folder ID; treat as folder name under rootFolderId.
+      // Treat as folder name under rootFolderId.
     }
   }
 
-  if (!rootFolderId) {
-    throw new Error('MAIN_DRIVE_FOLDER_ID belum dikonfigurasi untuk membuat folder baru.');
-  }
-
-  return resolveOrCreateSubfolder(rootFolderId, input);
+  const targetParent = extractGoogleResourceId(rootFolderId) || defaultRoot || null;
+  return resolveOrCreateSubfolder(drive, targetParent, input);
 }
 
 /**
- * Uploads a file buffer to targetFolderId (or a subfolder inside it).
- * @param {string} targetFolderId
- * @param {string} fileName
- * @param {string} mimeType
- * @param {Buffer} buffer
- * @param {string} [subfolderName]
- * @returns {Promise<{ id: string, name: string, mimeType: string, webViewLink: string }>}
+ * Creates a Google Drive folder (or returns existing matching folder) inside parentFolderId or the account's rootFolderId.
+ */
+export async function createDriveFolder(folderName, parentFolderId = null, account = 'acc1') {
+  const cleanName = String(folderName || '').trim();
+  if (!cleanName) {
+    throw new Error('Nama folder baru tidak boleh kosong.');
+  }
+  const { drive, rootFolderId } = getGoogleClients(account);
+  const explicitParent = extractGoogleResourceId(parentFolderId);
+  const candidateParent = explicitParent || rootFolderId || null;
+  return resolveOrCreateSubfolder(drive, candidateParent, cleanName);
+}
+
+/**
+ * Shares a Google Drive file or folder with a user email address.
+ */
+export async function shareDriveResource(
+  fileOrFolderIdOrUrl,
+  email,
+  role = 'reader',
+  account = 'acc1'
+) {
+  const fileId = extractGoogleResourceId(fileOrFolderIdOrUrl);
+  const cleanEmail = String(email || '').trim();
+  if (!fileId) {
+    throw new Error('fileId atau URL Drive yang ingin dibagikan tidak boleh kosong.');
+  }
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    throw new Error('Alamat email penerima akses Drive tidak valid.');
+  }
+
+  const normalizedRole = ['reader', 'writer', 'commenter'].includes(String(role).toLowerCase())
+    ? String(role).toLowerCase()
+    : 'reader';
+
+  const { drive } = getGoogleClients(account);
+  const res = await drive.permissions.create({
+    fileId,
+    sendNotificationEmail: true,
+    supportsAllDrives: true,
+    requestBody: {
+      type: 'user',
+      role: normalizedRole,
+      emailAddress: cleanEmail,
+    },
+    fields: 'id, role, emailAddress',
+  });
+
+  return {
+    permissionId: res.data.id || '',
+    fileId,
+    email: res.data.emailAddress || cleanEmail,
+    role: res.data.role || normalizedRole,
+  };
+}
+
+/**
+ * Uploads a file buffer to targetFolderId (or account's accessible rootFolderId / Drive root) or a subfolder inside it.
  */
 export async function uploadDriveFileBuffer(
-  targetFolderId,
+  targetFolderId = null,
   fileName,
   mimeType,
   buffer,
-  subfolderName
+  subfolderName,
+  account = 'acc1'
 ) {
-  if (!targetFolderId) {
-    throw new Error('Folder tujuan Google Drive belum dikonfigurasi.');
-  }
   if (!fileName || !String(fileName).trim()) {
     throw new Error('fileName tidak boleh kosong.');
   }
@@ -532,16 +699,22 @@ export async function uploadDriveFileBuffer(
     throw new Error('Data file harus berupa Buffer yang valid.');
   }
 
-  let parentFolderId = targetFolderId;
+  const { drive, rootFolderId } = getGoogleClients(account);
+  const explicitTarget = extractGoogleResourceId(targetFolderId);
+
+  let parentFolderId = explicitTarget
+    ? explicitTarget
+    : await resolveAccessibleFolderId(drive, rootFolderId);
+
   if (subfolderName && String(subfolderName).trim()) {
-    const sub = await resolveOrCreateSubfolder(targetFolderId, String(subfolderName));
+    const sub = await resolveOrCreateSubfolder(drive, parentFolderId, String(subfolderName));
     parentFolderId = sub.id;
   }
 
   const uploadRes = await drive.files.create({
     requestBody: {
       name: String(fileName).trim(),
-      parents: [parentFolderId],
+      ...(parentFolderId ? { parents: [parentFolderId] } : {}),
     },
     media: {
       mimeType: mimeType || 'application/octet-stream',
@@ -561,12 +734,10 @@ export async function uploadDriveFileBuffer(
 
 /**
  * Renames an existing file in Google Drive.
- * @param {string} fileId
- * @param {string} newName
- * @returns {Promise<{ id: string, name: string, mimeType: string, webViewLink: string }>}
  */
-export async function renameDriveFile(fileId, newName) {
-  if (!fileId || !String(fileId).trim()) {
+export async function renameDriveFile(fileIdOrUrl, newName, account = 'acc1') {
+  const fileId = extractGoogleResourceId(fileIdOrUrl);
+  if (!fileId) {
     throw new Error('fileId tidak boleh kosong.');
   }
   const cleanName = String(newName || '').trim();
@@ -574,8 +745,9 @@ export async function renameDriveFile(fileId, newName) {
     throw new Error('newName tidak boleh kosong.');
   }
 
+  const { drive } = getGoogleClients(account);
   const res = await drive.files.update({
-    fileId: String(fileId).trim(),
+    fileId,
     requestBody: { name: cleanName },
     fields: 'id, name, mimeType, webViewLink',
     supportsAllDrives: true,
@@ -591,16 +763,16 @@ export async function renameDriveFile(fileId, newName) {
 
 /**
  * Moves a file in Google Drive to trash (recoverable soft delete).
- * @param {string} fileId
- * @returns {Promise<{ id: string, name: string, trashed: boolean }>}
  */
-export async function trashDriveFile(fileId) {
-  if (!fileId || !String(fileId).trim()) {
+export async function trashDriveFile(fileIdOrUrl, account = 'acc1') {
+  const fileId = extractGoogleResourceId(fileIdOrUrl);
+  if (!fileId) {
     throw new Error('fileId tidak boleh kosong.');
   }
 
+  const { drive } = getGoogleClients(account);
   const res = await drive.files.update({
-    fileId: String(fileId).trim(),
+    fileId,
     requestBody: { trashed: true },
     fields: 'id, name, trashed',
     supportsAllDrives: true,
