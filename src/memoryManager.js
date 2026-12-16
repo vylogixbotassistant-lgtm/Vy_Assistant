@@ -1,12 +1,14 @@
 import 'dotenv/config';
 import { GoogleGenAI } from '@google/genai';
 import { supabase } from './services/supabaseClient.js';
+import { logTokenUsage } from './services/tokenTracker.js';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const SUMMARY_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 export const TODAY_CHAT_LIMIT = 25;
 export const GROUP_CHAT_LIMIT = 15;
 const COMPACTION_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const CHAT_RETENTION_DAYS = Math.max(Number(process.env.CHAT_RETENTION_DAYS || 14), 3);
 
 const inFlightCompactions = new Map();
 const lastCompactedDateByUser = new Map();
@@ -69,11 +71,17 @@ function getMonthKey(dateStr) {
  * @param {string} prompt
  * @returns {Promise<string>}
  */
-async function generateSummaryText(prompt) {
+async function generateSummaryText(prompt, phoneNumber = 'system') {
   if (!process.env.GEMINI_API_KEY) return '';
   const response = await ai.models.generateContent({
     model: SUMMARY_MODEL,
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
+  });
+  await logTokenUsage({
+    phoneNumber,
+    model: SUMMARY_MODEL,
+    operation: 'summary',
+    usageMetadata: response.usageMetadata,
   });
   return (response.text || '').trim();
 }
@@ -414,6 +422,25 @@ export async function ensureMemoryCompaction(phoneNumber, { force = false } = {}
         }
       }
 
+      // 4. Auto-prune old raw chat_messages (> CHAT_RETENTION_DAYS) that already have a daily summary
+      const cutoffDate = new Date(Date.now() - CHAT_RETENTION_DAYS * 86400000);
+      const cutoffStr = getWibDateStr(cutoffDate);
+      const { data: summarizedOldDates } = await supabase
+        .from('memory_summaries')
+        .select('period_key')
+        .eq('phone_number', phoneNumber)
+        .eq('period_type', 'daily')
+        .lt('period_key', cutoffStr);
+
+      const safeDeleteDates = (summarizedOldDates || []).map((r) => r.period_key).filter(Boolean);
+      if (safeDeleteDates.length > 0) {
+        await supabase
+          .from('chat_messages')
+          .delete()
+          .eq('phone_number', phoneNumber)
+          .in('date_str', safeDeleteDates);
+      }
+
       lastCompactedDateByUser.set(phoneNumber, todayWib);
     } catch (error) {
       console.error(`Gagal melakukan pemadatan memori untuk ${phoneNumber}:`, error.message);
@@ -427,7 +454,99 @@ export async function ensureMemoryCompaction(phoneNumber, { force = false } = {}
 }
 
 /**
- * Starts a periodic scheduler to compact hierarchical memories across active users.
+ * Returns row counts across Supabase tables so super_admin can monitor database capacity via chat.
+ */
+export async function getDatabaseMemoryStats() {
+  const [chatRes, summaryRes, factsRes, logsRes, usersRes, wakeRes, tokenRes] =
+    await Promise.all([
+      supabase.from('chat_messages').select('id', { count: 'exact', head: true }),
+      supabase.from('memory_summaries').select('id', { count: 'exact', head: true }),
+      supabase.from('user_facts').select('id', { count: 'exact', head: true }),
+      supabase.from('activity_logs').select('id', { count: 'exact', head: true }),
+      supabase.from('bot_users').select('phone_number', { count: 'exact', head: true }),
+      supabase.from('bot_wake_words').select('id', { count: 'exact', head: true }),
+      supabase.from('token_usage_logs').select('id', { count: 'exact', head: true }),
+    ]);
+
+  return {
+    chatRetentionDays: CHAT_RETENTION_DAYS,
+    tables: {
+      chat_messages: chatRes.count || 0,
+      memory_summaries: summaryRes.count || 0,
+      user_facts: factsRes.count || 0,
+      activity_logs: logsRes.count || 0,
+      bot_users: usersRes.count || 0,
+      bot_wake_words: wakeRes.error ? null : wakeRes.count || 0,
+      token_usage_logs: tokenRes.error ? null : tokenRes.count || 0,
+    },
+  };
+}
+
+/**
+ * Cleans up old rows from Supabase memory/log tables on super_admin command.
+ * @param {{ target?: string, older_than_days?: number, phone_number?: string|null }} [options]
+ */
+export async function cleanupMemoryData({
+  target = 'chat_messages',
+  older_than_days = 7,
+  phone_number = null,
+} = {}) {
+  const days = Math.max(Number(older_than_days) || 0, 0);
+  const cutoffIso = new Date(Date.now() - days * 86400000).toISOString();
+  const cutoffDateStr = getWibDateStr(new Date(Date.now() - days * 86400000));
+  const cleanPhone = phone_number ? String(phone_number).trim() : null;
+  const deleted = {};
+
+  const shouldRun = (name) => target === name || target === 'all_old';
+
+  if (shouldRun('chat_messages')) {
+    let q = supabase.from('chat_messages').delete();
+    if (days > 0) q = q.lt('date_str', cutoffDateStr);
+    else q = q.neq('id', 0);
+    if (cleanPhone) q = q.eq('phone_number', cleanPhone);
+    const { data, error } = await q.select('id');
+    if (error) throw new Error(`Gagal hapus chat_messages: ${error.message}`);
+    deleted.chat_messages = data?.length || 0;
+  }
+
+  if (shouldRun('memory_summaries')) {
+    const summaryDays = target === 'all_old' ? Math.max(days, 90) : days;
+    const summaryCutoffIso = new Date(Date.now() - summaryDays * 86400000).toISOString();
+    let q = supabase.from('memory_summaries').delete();
+    if (summaryDays > 0) q = q.lt('created_at', summaryCutoffIso);
+    else q = q.neq('id', 0);
+    if (cleanPhone) q = q.eq('phone_number', cleanPhone);
+    const { data, error } = await q.select('id');
+    if (error) throw new Error(`Gagal hapus memory_summaries: ${error.message}`);
+    deleted.memory_summaries = data?.length || 0;
+  }
+
+  if (shouldRun('activity_logs')) {
+    let q = supabase.from('activity_logs').delete();
+    if (days > 0) q = q.lt('created_at', cutoffIso);
+    else q = q.neq('id', 0);
+    if (cleanPhone) q = q.eq('phone_number', cleanPhone);
+    const { data, error } = await q.select('id');
+    if (error) throw new Error(`Gagal hapus activity_logs: ${error.message}`);
+    deleted.activity_logs = data?.length || 0;
+  }
+
+  if (shouldRun('token_usage_logs')) {
+    let q = supabase.from('token_usage_logs').delete();
+    if (days > 0) q = q.lt('date_str', cutoffDateStr);
+    else q = q.neq('id', 0);
+    if (cleanPhone) q = q.eq('phone_number', cleanPhone);
+    const { data, error } = await q.select('id');
+    if (error) throw new Error(`Gagal hapus token_usage_logs: ${error.message}`);
+    deleted.token_usage_logs = data?.length || 0;
+  }
+
+  return { target, older_than_days: days, phone_number: cleanPhone, deleted };
+}
+
+/**
+ * Starts a periodic scheduler to compact hierarchical memories across active users
+ * and prune old group chat_messages beyond CHAT_RETENTION_DAYS.
  * @returns {NodeJS.Timeout}
  */
 export function startMemoryScheduler() {
@@ -441,6 +560,13 @@ export function startMemoryScheduler() {
       for (const user of users || []) {
         await ensureMemoryCompaction(user.phone_number, { force: true });
       }
+
+      const cutoffStr = getWibDateStr(new Date(Date.now() - CHAT_RETENTION_DAYS * 86400000));
+      await supabase
+        .from('chat_messages')
+        .delete()
+        .like('phone_number', 'group_%')
+        .lt('date_str', cutoffStr);
     } catch (error) {
       console.error('Error pada scheduler memori:', error.message);
     }

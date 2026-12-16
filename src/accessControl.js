@@ -499,3 +499,188 @@ export async function listMembersAndLogs() {
     recentLogs: logsRes.data || [],
   };
 }
+
+/**
+ * Normalizes target_id according to wake-word scope (`global`, `group`, `user`).
+ * @param {'global'|'group'|'user'} scope
+ * @param {string|null|undefined} targetId
+ * @returns {string|null}
+ */
+export function normalizeWakeWordTarget(scope, targetId) {
+  if (scope === 'global') {
+    return null;
+  }
+  const raw = String(targetId || '').trim();
+  if (!raw) {
+    throw new Error(`target_id wajib diisi untuk scope "${scope}".`);
+  }
+  if (scope === 'group') {
+    if (!raw.endsWith('@g.us')) {
+      throw new Error('target_id untuk scope "group" harus berupa Group JID (@g.us).');
+    }
+    return raw;
+  }
+  if (scope === 'user') {
+    const digits = normalizePhoneNumber(raw);
+    if (!digits) {
+      throw new Error('target_id untuk scope "user" harus berupa nomor WhatsApp atau JID valid.');
+    }
+    return `${digits}@s.whatsapp.net`;
+  }
+  throw new Error('scope harus bernilai "global", "group", atau "user".');
+}
+
+/**
+ * Seeds default wake-words into `bot_wake_words` (scope = 'global') if the table is currently empty.
+ * @param {string[]} defaultWords
+ * @returns {Promise<number>}
+ */
+export async function seedDefaultWakeWordsIfEmpty(defaultWords = []) {
+  const { count, error } = await supabase
+    .from('bot_wake_words')
+    .select('id', { count: 'exact', head: true });
+
+  if (error) {
+    throw error;
+  }
+  if ((count || 0) > 0) {
+    return 0;
+  }
+
+  const cleanWords = [
+    ...new Set(
+      (defaultWords || [])
+        .map((w) => String(w || '').trim().toLowerCase())
+        .filter(Boolean)
+    ),
+  ];
+
+  if (cleanWords.length === 0) return 0;
+
+  const rows = cleanWords.map((word) => ({
+    scope: 'global',
+    target_id: null,
+    word,
+  }));
+
+  const { error: insertErr } = await supabase.from('bot_wake_words').insert(rows);
+  if (insertErr && insertErr.code !== '23505') {
+    throw insertErr;
+  }
+  return rows.length;
+}
+
+/**
+ * Loads all rows from `bot_wake_words` for in-memory caching.
+ * @returns {Promise<Array<{ id: number, scope: 'global'|'group'|'user', target_id: string|null, word: string, created_at: string }>>}
+ */
+export async function loadAllWakeWords() {
+  const { data, error } = await supabase
+    .from('bot_wake_words')
+    .select('id, scope, target_id, word, created_at')
+    .order('id', { ascending: true });
+
+  if (error) {
+    throw new Error(`Gagal memuat bot_wake_words: ${error.message}`);
+  }
+  return data || [];
+}
+
+/**
+ * Lists wake-words optionally filtered by scope and target_id.
+ * @param {{ scope?: 'global'|'group'|'user', target_id?: string|null }} [filters]
+ */
+export async function listWakeWords({ scope = null, target_id = null } = {}) {
+  let query = supabase
+    .from('bot_wake_words')
+    .select('id, scope, target_id, word, created_at')
+    .order('scope', { ascending: true })
+    .order('word', { ascending: true });
+
+  if (scope) {
+    query = query.eq('scope', scope);
+    if (scope !== 'global' && target_id) {
+      query = query.eq('target_id', normalizeWakeWordTarget(scope, target_id));
+    }
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    throw new Error(`Gagal membaca bot_wake_words: ${error.message}`);
+  }
+  return data || [];
+}
+
+/**
+ * Adds a wake-word rule to `bot_wake_words` (ignores duplicates cleanly).
+ * @param {{ scope: 'global'|'group'|'user', target_id?: string|null, word: string }} params
+ */
+export async function addWakeWord({ scope, target_id = null, word }) {
+  const cleanWord = String(word || '').trim().toLowerCase();
+  if (!cleanWord) {
+    throw new Error('word tidak boleh kosong.');
+  }
+  const normalizedTarget = normalizeWakeWordTarget(scope, target_id);
+
+  const { data, error } = await supabase
+    .from('bot_wake_words')
+    .insert({
+      scope,
+      target_id: normalizedTarget,
+      word: cleanWord,
+    })
+    .select()
+    .single();
+
+  if (error) {
+    if (error.code === '23505') {
+      return { alreadyExists: true, scope, target_id: normalizedTarget, word: cleanWord };
+    }
+    throw new Error(`Gagal menambah wake-word: ${error.message}`);
+  }
+
+  return { alreadyExists: false, ...data };
+}
+
+/**
+ * Removes a specific wake-word rule from `bot_wake_words`.
+ * @param {{ scope: 'global'|'group'|'user', target_id?: string|null, word: string }} params
+ */
+export async function removeWakeWord({ scope, target_id = null, word }) {
+  const cleanWord = String(word || '').trim().toLowerCase();
+  if (!cleanWord) {
+    throw new Error('word tidak boleh kosong.');
+  }
+  const normalizedTarget = normalizeWakeWordTarget(scope, target_id);
+
+  let query = supabase
+    .from('bot_wake_words')
+    .delete()
+    .eq('scope', scope)
+    .eq('word', cleanWord);
+
+  query = normalizedTarget === null ? query.is('target_id', null) : query.eq('target_id', normalizedTarget);
+
+  const { data, error } = await query.select('id, scope, target_id, word');
+  if (error) {
+    throw new Error(`Gagal menghapus wake-word: ${error.message}`);
+  }
+  return { deletedCount: data?.length || 0, deleted: data || [] };
+}
+
+/**
+ * Clears all wake-word rules for a given scope (and target_id when scope is group/user).
+ * @param {{ scope: 'global'|'group'|'user', target_id?: string|null }} params
+ */
+export async function clearWakeWordScope({ scope, target_id = null }) {
+  const normalizedTarget = normalizeWakeWordTarget(scope, target_id);
+
+  let query = supabase.from('bot_wake_words').delete().eq('scope', scope);
+  query = normalizedTarget === null ? query.is('target_id', null) : query.eq('target_id', normalizedTarget);
+
+  const { data, error } = await query.select('id, scope, target_id, word');
+  if (error) {
+    throw new Error(`Gagal membersihkan wake-words pada scope "${scope}": ${error.message}`);
+  }
+  return { deletedCount: data?.length || 0 };
+}

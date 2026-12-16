@@ -33,21 +33,35 @@ import {
 } from './googleDrive.js';
 import {
   GROUP_CHAT_LIMIT,
+  cleanupMemoryData,
   ensureMemoryCompaction,
+  getDatabaseMemoryStats,
   getMemoryContext,
   getTodayChatHistory,
   saveChatMessage,
   saveUserFact,
 } from '../memoryManager.js';
 import {
+  getBotSchedules,
+  refreshScheduleCache,
+  resetBotSchedule,
+  upsertBotSchedule,
+} from './scheduleManager.js';
+import { getTokenUsageStats, logTokenUsage } from './tokenTracker.js';
+import {
+  addWakeWord,
+  clearWakeWordScope,
   enforceMemberSandbox,
   grantMemberAccess,
   listMembersAndLogs,
+  listWakeWords,
   lockdownAllMembers,
   logActivity,
   normalizePhoneNumber,
+  removeWakeWord,
   revokeMemberAccess,
 } from '../accessControl.js';
+import { getPassiveGroupContext } from './groupContextBuffer.js';
 import { findSentMessageKey, listSentMessages } from './waMessageStore.js';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -86,9 +100,18 @@ async function generateContentWithRetry(params) {
 
 let groupLister = null;
 let waMessageHandlers = null;
+let wakeWordRefresher = null;
 
 export function setGroupLister(listerFn) {
   groupLister = typeof listerFn === 'function' ? listerFn : null;
+}
+
+/**
+ * Registers a callback to reload in-memory wake-word cache from Supabase in real time.
+ * @param {() => Promise<void>} refresherFn
+ */
+export function setWakeWordRefresher(refresherFn) {
+  wakeWordRefresher = typeof refresherFn === 'function' ? refresherFn : null;
 }
 
 /**
@@ -501,6 +524,156 @@ const WA_MANAGE_TOOLS = [
   },
 ];
 
+const MANAGE_WAKE_WORDS_TOOL = {
+  name: 'manage_wake_words',
+  description:
+    'Mengelola kata pemicu (wake-words) bot secara granular pada 3 lapis: global, group (@g.us), atau user (628xxx@s.whatsapp.net) di Supabase dan langsung me-refresh cache bot.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      action: {
+        type: Type.STRING,
+        format: 'enum',
+        enum: ['list', 'add', 'remove', 'clear_scope'],
+        description: 'Aksi: list, add, remove, atau clear_scope.',
+      },
+      scope: {
+        type: Type.STRING,
+        format: 'enum',
+        enum: ['global', 'group', 'user'],
+        description: 'Lapis scope aturan: global, group, atau user.',
+      },
+      target_id: {
+        type: Type.STRING,
+        description:
+          'Opsional untuk global; wajib untuk group (JID @g.us dari list_joined_groups) atau user (nomor HP / @s.whatsapp.net dari list_members_and_logs).',
+      },
+      word: {
+        type: Type.STRING,
+        description: 'Kata pemicu (wajib untuk action add dan remove).',
+      },
+    },
+    required: ['action'],
+  },
+};
+
+const GET_GROUP_RECAP_TOOL = {
+  name: 'get_group_chat_recap',
+  description:
+    'Membaca isi rolling buffer percakapan grup terbaru (maks 60 pesan terakhir yang disimpan secara pasif) untuk merangkum/merekap obrolan grup dari chat pribadi.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      group_jid: {
+        type: Type.STRING,
+        description: 'Group JID (@g.us) target dari list_joined_groups.',
+      },
+      limit: {
+        type: Type.INTEGER,
+        description: 'Jumlah pesan terakhir yang diambil (default 30, maks 60).',
+      },
+    },
+    required: ['group_jid'],
+  },
+};
+
+const MANAGE_BOT_SCHEDULE_TOOL = {
+  name: 'manage_bot_schedule',
+  description:
+    'Mengatur jadwal ON/OFF otomatis bot (global atau per grup @g.us) zona WIB agar bot aktif/pause sesuai jam yang ditentukan lewat obrolan.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      action: {
+        type: Type.STRING,
+        format: 'enum',
+        enum: ['get', 'set', 'reset'],
+        description: 'Aksi: get (lihat jadwal), set (atur/ubah jadwal), reset (kembali selalu aktif).',
+      },
+      scope: {
+        type: Type.STRING,
+        format: 'enum',
+        enum: ['global', 'group'],
+        description: 'Target scope jadwal: global atau group.',
+      },
+      target_id: {
+        type: Type.STRING,
+        description: 'Wajib diisi Group JID (@g.us) bila scope adalah group.',
+      },
+      is_enabled: {
+        type: Type.BOOLEAN,
+        description: 'True = bot aktif (mengikuti jam jika diisi), False = matikan/pause bot.',
+      },
+      active_start: {
+        type: Type.STRING,
+        description: 'Jam mulai aktif format HH:MM WIB (misal "07:00"). Kosongkan jika tanpa batas jam.',
+      },
+      active_end: {
+        type: Type.STRING,
+        description: 'Jam selesai aktif format HH:MM WIB (misal "22:00"). Kosongkan jika tanpa batas jam.',
+      },
+      allow_super_admin: {
+        type: Type.BOOLEAN,
+        description: 'True = Super Admin tetap dilayani di jam OFF agar tetap bisa kontrol bot (default true).',
+      },
+    },
+    required: ['action'],
+  },
+};
+
+const MANAGE_MEMORY_DB_TOOL = {
+  name: 'manage_memory_database',
+  description:
+    'Mengecek jumlah baris & kapasitas tabel database memori di Supabase atau membersihkan/menghapus riwayat lama (chat_messages, memory_summaries, activity_logs, token_usage_logs).',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      action: {
+        type: Type.STRING,
+        format: 'enum',
+        enum: ['stats', 'cleanup'],
+        description: 'stats = cek jumlah baris tabel; cleanup = hapus data lama.',
+      },
+      target: {
+        type: Type.STRING,
+        format: 'enum',
+        enum: ['chat_messages', 'memory_summaries', 'activity_logs', 'token_usage_logs', 'all_old'],
+        description: 'Tabel target yang dibersihkan saat action=cleanup.',
+      },
+      older_than_days: {
+        type: Type.INTEGER,
+        description: 'Hapus data yang lebih tua dari N hari (misal 7 atau 30; 0 untuk hapus semua pada target).',
+      },
+      phone_number: {
+        type: Type.STRING,
+        description: 'Opsional: filter nomor HP (628xxx) atau group_<jid> tertentu saja.',
+      },
+    },
+    required: ['action'],
+  },
+};
+
+const GET_TOKEN_USAGE_TOOL = {
+  name: 'get_token_usage_stats',
+  description:
+    'Melihat laporan pemakaian token Gemini API (prompt, output, total request, per operasi & per user) dari Supabase.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      period: {
+        type: Type.STRING,
+        format: 'enum',
+        enum: ['today', 'week', 'month', 'all'],
+        description: 'Rentang waktu laporan: today, week, month, atau all (default today).',
+      },
+      phone_number: {
+        type: Type.STRING,
+        description: 'Opsional: filter pemakaian untuk nomor HP tertentu.',
+      },
+    },
+  },
+};
+
 function buildDriveTools(isSuperAdmin) {
   return [
     {
@@ -747,7 +920,7 @@ function formatMemorySection(memoryCtx) {
 
 export function getActiveToolDeclarations({ isSuperAdmin, isGroup }) {
   if (isGroup) {
-    // In public groups, strictly disable Sheets, Admin, group-listing, send_whatsapp_message, and personal fact tools.
+    // In public groups, strictly disable Sheets, Admin, group-listing, send_whatsapp_message, wake-word mgmt, recap, and personal fact tools.
     return isSuperAdmin
       ? [...buildDriveTools(true), ...WA_MANAGE_TOOLS]
       : [...buildDriveTools(false)];
@@ -761,6 +934,11 @@ export function getActiveToolDeclarations({ isSuperAdmin, isGroup }) {
         LIST_GROUPS_TOOL,
         SEND_WA_MESSAGE_TOOL,
         ...WA_MANAGE_TOOLS,
+        MANAGE_WAKE_WORDS_TOOL,
+        GET_GROUP_RECAP_TOOL,
+        MANAGE_BOT_SCHEDULE_TOOL,
+        MANAGE_MEMORY_DB_TOOL,
+        GET_TOKEN_USAGE_TOOL,
       ]
     : [...buildDriveTools(false), FACT_TOOL];
 }
@@ -869,6 +1047,11 @@ export function buildSystemInstruction(user, memoryCtx, { isGroup = false, group
     '- Gunakan grant_member_access, revoke_member_access, lockdown_all_members, dan list_members_and_logs untuk mengelola akses WhatsApp member/tamu ke folder Drive tertentu.',
     '- Gunakan list_joined_groups bila admin meminta daftar nama grup dan Group JID (@g.us) tempat bot tergabung.',
     '- Gunakan send_whatsapp_message untuk mengirim pesan langsung ke JID grup (@g.us) atau nomor WA tujuan tanpa perlu di-tag di grup. Gunakan list_sent_messages, edit_whatsapp_message, dan delete_whatsapp_message untuk melihat, mengedit, atau menghapus pesan yang dikirim bot.',
+    '- Gunakan manage_wake_words untuk melihat, menambah, menghapus, atau mereset kata pemicu bot (`global`, `group`, `user`). Jika admin hanya menyebut nama grup atau nama member, cari dulu JID/nomornya via `list_joined_groups` atau `list_members_and_logs` sebelum memanggil `manage_wake_words`.',
+    '- Gunakan get_group_chat_recap (bersama `list_joined_groups`) bila admin di chat pribadi meminta rekap atau menanyakan isi obrolan terbaru di suatu grup.',
+    '- Gunakan manage_bot_schedule untuk mengecek atau mengatur jadwal aktif/nonaktif (ON/OFF) bot secara global atau per grup (jam WIB).',
+    '- Gunakan manage_memory_database untuk mengecek jumlah baris database Supabase atau membersihkan riwayat lama (`chat_messages`, `memory_summaries`, `activity_logs`, `token_usage_logs`), dan minta konfirmasi dulu sebelum hapus massal.',
+    '- Gunakan get_token_usage_stats bila admin menanyakan statistik atau pemakaian token Gemini API (hari ini, minggu ini, bulan ini, atau total).',
     '- JANGAN PERNAH menghapus file Google Drive secara permanen.',
     '- Jangan mengarang isi file, ID file, link, log, atau isi Google Sheet. Selalu verifikasi melalui tool.',
     '',
@@ -914,6 +1097,11 @@ async function executeToolCall({
       'edit_whatsapp_message',
       'delete_whatsapp_message',
       'list_sent_messages',
+      'manage_wake_words',
+      'get_group_chat_recap',
+      'manage_bot_schedule',
+      'manage_memory_database',
+      'get_token_usage_stats',
     ]);
 
     const groupDisabledTools = new Set([
@@ -932,6 +1120,11 @@ async function executeToolCall({
       'share_drive_file',
       'list_joined_groups',
       'send_whatsapp_message',
+      'manage_wake_words',
+      'get_group_chat_recap',
+      'manage_bot_schedule',
+      'manage_memory_database',
+      'get_token_usage_stats',
       'save_user_fact',
     ]);
 
@@ -1215,6 +1408,105 @@ async function executeToolCall({
           deletedMessageId: key.id,
           remoteJid: key.remoteJid,
         };
+      }
+
+      case 'manage_wake_words': {
+        const action = String(args.action || '').trim();
+        const scope = args.scope || null;
+        const targetId = args.target_id || null;
+
+        if (action === 'list') {
+          const items = await listWakeWords({ scope, target_id: targetId });
+          return { success: true, total: items.length, wakeWords: items };
+        }
+
+        if (!scope) {
+          return { success: false, error: 'Parameter scope (global|group|user) wajib diisi.' };
+        }
+
+        let result;
+        if (action === 'add') {
+          result = await addWakeWord({ scope, target_id: targetId, word: args.word });
+        } else if (action === 'remove') {
+          result = await removeWakeWord({ scope, target_id: targetId, word: args.word });
+        } else if (action === 'clear_scope') {
+          result = await clearWakeWordScope({ scope, target_id: targetId });
+        } else {
+          return { success: false, error: `Action "${action}" tidak dikenali.` };
+        }
+
+        if (wakeWordRefresher) {
+          await wakeWordRefresher();
+        }
+        return { success: true, action, scope, target_id: targetId, cacheRefreshed: Boolean(wakeWordRefresher), ...result };
+      }
+
+      case 'get_group_chat_recap': {
+        const groupJidTarget = String(args.group_jid || '').trim();
+        if (!groupJidTarget) {
+          return { success: false, error: 'group_jid wajib diisi.' };
+        }
+        const messages = await getPassiveGroupContext(groupJidTarget, args.limit || 30);
+        return {
+          success: true,
+          group_jid: groupJidTarget,
+          totalMessages: messages.length,
+          messages,
+        };
+      }
+
+      case 'manage_bot_schedule': {
+        const action = String(args.action || 'get').trim();
+        if (action === 'get') {
+          const schedules = await getBotSchedules();
+          return { success: true, total: schedules.length, schedules };
+        }
+        if (action === 'set') {
+          const saved = await upsertBotSchedule({
+            scope: args.scope || 'global',
+            target_id: args.target_id || null,
+            is_enabled: args.is_enabled ?? true,
+            active_start: args.active_start ?? null,
+            active_end: args.active_end ?? null,
+            allow_super_admin: args.allow_super_admin ?? true,
+          });
+          await refreshScheduleCache();
+          return { success: true, schedule: saved };
+        }
+        if (action === 'reset') {
+          const res = await resetBotSchedule({
+            scope: args.scope || 'global',
+            target_id: args.target_id || null,
+          });
+          await refreshScheduleCache();
+          return { success: true, ...res };
+        }
+        return { success: false, error: `Action jadwal "${action}" tidak dikenali.` };
+      }
+
+      case 'manage_memory_database': {
+        const action = String(args.action || 'stats').trim();
+        if (action === 'stats') {
+          const stats = await getDatabaseMemoryStats();
+          return { success: true, ...stats };
+        }
+        if (action === 'cleanup') {
+          const res = await cleanupMemoryData({
+            target: args.target || 'chat_messages',
+            older_than_days: args.older_than_days ?? 7,
+            phone_number: args.phone_number || null,
+          });
+          return { success: true, ...res };
+        }
+        return { success: false, error: `Action database "${action}" tidak dikenali.` };
+      }
+
+      case 'get_token_usage_stats': {
+        const stats = await getTokenUsageStats({
+          period: args.period || 'today',
+          phoneNumber: args.phone_number || null,
+        });
+        return { success: true, ...stats };
       }
 
       case 'search_drive_files': {
@@ -1586,6 +1878,7 @@ export async function processUserMessage({
   isGroup = false,
   groupJid = null,
   quotedContext = null,
+  passiveGroupContext = [],
 }) {
   if (!process.env.GEMINI_API_KEY) {
     throw new Error('GEMINI_API_KEY belum diisi di environment variables.');
@@ -1632,12 +1925,21 @@ export async function processUserMessage({
     ? `[METADATA PESAN YANG DI-REPLY]: messageId="${quotedContext.messageId}", jid="${quotedContext.jid}", fromMe=${Boolean(quotedContext.fromMe)}${quotedContext.participant ? `, participant="${quotedContext.participant}"` : ''}${quotedContext.quotedText ? `, isi="${quotedContext.quotedText.slice(0, 200)}"` : ''}`
     : '';
 
+  const passiveBanner =
+    isGroup && Array.isArray(passiveGroupContext) && passiveGroupContext.length > 0
+      ? `[KONTEKS OBROLAN GRUP TERAKHIR (PASSIVE BUFFER)]:\n${passiveGroupContext
+          .slice(-25)
+          .map((m) => `- ${m.senderName}: ${m.text}`)
+          .join('\n')}`
+      : '';
+
   const currentUserParts = [
     {
       text:
         [
           runtimeMediaBanner,
           quotedBanner,
+          passiveBanner,
           historyUserText,
           mediaFile && !cleanText
             ? '(User mengirim lampiran tanpa caption teks. Analisis isinya dan tanggapi atau proses sesuai konteks.)'
@@ -1684,6 +1986,9 @@ export async function processUserMessage({
 
   const filesToSend = [];
   let finalReplyText = '';
+  let promptTokensSum = 0;
+  let candidatesTokensSum = 0;
+  let totalTokensSum = 0;
 
   for (let step = 0; step < MAX_TOOL_ITERATIONS; step++) {
     const response = await generateContentWithRetry({
@@ -1691,6 +1996,12 @@ export async function processUserMessage({
       contents,
       config,
     });
+
+    if (response.usageMetadata) {
+      promptTokensSum += Number(response.usageMetadata.promptTokenCount || 0);
+      candidatesTokensSum += Number(response.usageMetadata.candidatesTokenCount || 0);
+      totalTokensSum += Number(response.usageMetadata.totalTokenCount || 0);
+    }
 
     const modelContent = response.candidates?.[0]?.content;
     if (modelContent) {
@@ -1748,6 +2059,16 @@ export async function processUserMessage({
 
   await saveChatMessage(memoryKey, 'user', historyUserText);
   await saveChatMessage(memoryKey, 'model', finalReplyText);
+  await logTokenUsage({
+    phoneNumber,
+    model: MODEL_NAME,
+    operation: isGroup ? 'group_chat' : 'chat',
+    usageMetadata: {
+      promptTokenCount: promptTokensSum,
+      candidatesTokenCount: candidatesTokensSum,
+      totalTokenCount: totalTokensSum,
+    },
+  });
 
   return {
     replyText: finalReplyText,

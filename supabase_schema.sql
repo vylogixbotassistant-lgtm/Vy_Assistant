@@ -87,6 +87,52 @@ CREATE INDEX IF NOT EXISTS idx_activity_logs_created
 CREATE INDEX IF NOT EXISTS idx_activity_logs_user_created
   ON public.activity_logs (phone_number, created_at DESC);
 
+-- 7. Granular 3-layer wake-words (global | group | user)
+CREATE TABLE IF NOT EXISTS public.bot_wake_words (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  scope TEXT NOT NULL CHECK (scope IN ('global', 'group', 'user')),
+  target_id TEXT NULL,
+  word TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_wake_words_unique
+  ON public.bot_wake_words (scope, COALESCE(target_id, ''), word);
+
+CREATE INDEX IF NOT EXISTS idx_bot_wake_words_scope_target
+  ON public.bot_wake_words (scope, target_id);
+
+-- 8. Bot ON/OFF schedules controllable via chat (global | group)
+CREATE TABLE IF NOT EXISTS public.bot_schedules (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  scope TEXT NOT NULL CHECK (scope IN ('global', 'group')),
+  target_id TEXT NULL,
+  is_enabled BOOLEAN NOT NULL DEFAULT true,
+  active_start TEXT NULL,
+  active_end TEXT NULL,
+  allow_super_admin BOOLEAN NOT NULL DEFAULT true,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_schedules_unique
+  ON public.bot_schedules (scope, COALESCE(target_id, ''));
+
+-- 9. Gemini API token usage logs for admin monitoring
+CREATE TABLE IF NOT EXISTS public.token_usage_logs (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  date_str TEXT NOT NULL,
+  phone_number TEXT NOT NULL,
+  model TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  candidates_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_token_usage_date_user
+  ON public.token_usage_logs (date_str DESC, phone_number);
+
 -- Enable Row Level Security on all public tables so anon/authenticated Data API has no unauthenticated access;
 -- server-side queries use Supabase service_role secret key which bypasses RLS.
 ALTER TABLE public.wa_sessions ENABLE ROW LEVEL SECURITY;
@@ -95,3 +141,6 @@ ALTER TABLE public.memory_summaries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_facts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bot_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.activity_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bot_wake_words ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bot_schedules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.token_usage_logs ENABLE ROW LEVEL SECURITY;

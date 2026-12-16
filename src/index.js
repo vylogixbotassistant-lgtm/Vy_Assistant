@@ -17,13 +17,29 @@ import {
   authorizeIncomingUser,
   ensureSuperAdminSeeded,
   extractSenderPhone,
+  getSuperAdminPhone,
+  loadAllWakeWords,
   logActivity,
   normalizePhoneNumber,
+  seedDefaultWakeWordsIfEmpty,
   setAdminNotifier,
 } from './accessControl.js';
 import { startMemoryScheduler } from './memoryManager.js';
-import { processUserMessage, setGroupLister, setWaMessageHandlers } from './services/gemini.js';
+import {
+  processUserMessage,
+  setGroupLister,
+  setWaMessageHandlers,
+  setWakeWordRefresher,
+} from './services/gemini.js';
 import { resolveAccountConfig } from './services/googleAuth.js';
+import {
+  appendPassiveGroupMessage,
+  getPassiveGroupContext,
+} from './services/groupContextBuffer.js';
+import {
+  isBotActiveBySchedule,
+  refreshScheduleCache,
+} from './services/scheduleManager.js';
 import {
   recordSentMessage,
   removeSentMessage,
@@ -135,6 +151,81 @@ export function parseBotWakeWords(rawEnv = process.env.BOT_WAKE_WORDS) {
     .map((item) => item.trim().toLowerCase())
     .filter(Boolean);
   return [...new Set([...DEFAULT_BOT_WAKE_WORDS, ...custom])];
+}
+
+export const wakeWordCache = {
+  globalSet: new Set(parseBotWakeWords()),
+  groupMap: new Map(),
+  userMap: new Map(),
+};
+
+/**
+ * Replaces the in-memory 3-layer wake-word cache from Supabase rows.
+ * @param {Array<{ scope: string, target_id: string|null, word: string }>} rows
+ */
+export function populateWakeWordCache(rows = []) {
+  const nextGlobal = new Set();
+  const nextGroup = new Map();
+  const nextUser = new Map();
+
+  for (const row of rows || []) {
+    const word = String(row?.word || '').trim().toLowerCase();
+    if (!word) continue;
+    if (row.scope === 'global') {
+      nextGlobal.add(word);
+    } else if (row.scope === 'group' && row.target_id) {
+      if (!nextGroup.has(row.target_id)) nextGroup.set(row.target_id, new Set());
+      nextGroup.get(row.target_id).add(word);
+    } else if (row.scope === 'user' && row.target_id) {
+      if (!nextUser.has(row.target_id)) nextUser.set(row.target_id, new Set());
+      nextUser.get(row.target_id).add(word);
+    }
+  }
+
+  wakeWordCache.globalSet = nextGlobal;
+  wakeWordCache.groupMap = nextGroup;
+  wakeWordCache.userMap = nextUser;
+}
+
+/**
+ * Seeds default wake-words if `bot_wake_words` is empty, then reloads cache from Supabase.
+ * Falls back safely to env defaults if Supabase table has not been created yet.
+ */
+export async function refreshWakeWordCache() {
+  try {
+    await seedDefaultWakeWordsIfEmpty(parseBotWakeWords());
+    const rows = await loadAllWakeWords();
+    populateWakeWordCache(rows);
+    console.log(
+      `Wake-word cache dimuat: ${wakeWordCache.globalSet.size} global, ${wakeWordCache.groupMap.size} grup, ${wakeWordCache.userMap.size} user.`
+    );
+  } catch (error) {
+    console.warn(
+      `Gagal memuat bot_wake_words dari Supabase (fallback ke default BOT_WAKE_WORDS): ${error.message}`
+    );
+    wakeWordCache.globalSet = new Set(parseBotWakeWords());
+    wakeWordCache.groupMap = new Map();
+    wakeWordCache.userMap = new Map();
+  }
+}
+
+/**
+ * Returns combined active wake-words for a group message from globalSet + groupMap + userMap (0 ms).
+ * @param {string} [remoteJid]
+ * @param {string} [resolvedSenderJid]
+ * @returns {string[]}
+ */
+export function getEffectiveWakeWords(remoteJid = '', resolvedSenderJid = '') {
+  const merged = new Set(wakeWordCache.globalSet);
+  const groupWords = remoteJid ? wakeWordCache.groupMap.get(remoteJid) : null;
+  if (groupWords) {
+    for (const w of groupWords) merged.add(w);
+  }
+  const userWords = resolvedSenderJid ? wakeWordCache.userMap.get(resolvedSenderJid) : null;
+  if (userWords) {
+    for (const w of userWords) merged.add(w);
+  }
+  return [...merged];
 }
 
 /**
@@ -529,19 +620,38 @@ async function connectWhatsApp() {
         const isGroup = remoteJid.endsWith('@g.us');
         const botIds = getBotIdentities(sock);
 
+        const senderPhone = isGroup
+          ? await resolveGroupSenderPhone(sock, msg)
+          : extractSenderPhone(msg.key);
+        const resolvedSenderJid = senderPhone ? `${senderPhone}@s.whatsapp.net` : '';
+
         if (isGroup) {
           const allowedGroups = parseAllowedGroupJids();
           if (allowedGroups.length > 0 && !allowedGroups.includes(remoteJid)) {
             continue;
           }
-          if (!isGroupMessageTriggered(msg, botIds)) {
+
+          const effectiveWakeWords = getEffectiveWakeWords(remoteJid, resolvedSenderJid);
+          if (!isGroupMessageTriggered(msg, botIds, effectiveWakeWords)) {
+            // Silent Listener: buffer text/caption from registered users without calling Gemini
+            if (senderPhone) {
+              const passiveUser = await authorizeIncomingUser(senderPhone);
+              if (passiveUser) {
+                const { rawText } = extractRawTextAndContextInfo(msg.message);
+                if (rawText && rawText.trim()) {
+                  await appendPassiveGroupMessage({
+                    groupJid: remoteJid,
+                    senderName: passiveUser.name || msg.pushName || senderPhone,
+                    senderJid: resolvedSenderJid,
+                    text: rawText,
+                  });
+                }
+              }
+            }
             continue;
           }
         }
 
-        const senderPhone = isGroup
-          ? await resolveGroupSenderPhone(sock, msg)
-          : extractSenderPhone(msg.key);
         if (!senderPhone) {
           if (isGroup) {
             await logActivity({
@@ -572,6 +682,19 @@ async function connectWhatsApp() {
           continue;
         }
 
+        // Bot ON/OFF schedule check (0 ms in-memory)
+        const isSuperAdminSender =
+          user.role === 'super_admin' || senderPhone === getSuperAdminPhone();
+        if (
+          !isBotActiveBySchedule({
+            isGroup,
+            groupJid: isGroup ? remoteJid : null,
+            isSuperAdmin: isSuperAdminSender,
+          })
+        ) {
+          continue;
+        }
+
         const queueKey = isGroup ? `group_${remoteJid}` : user.phone_number;
         const quotedContext = extractQuotedContext(msg, botIds);
 
@@ -583,6 +706,10 @@ async function connectWhatsApp() {
           await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
 
           try {
+            const passiveGroupContext = isGroup
+              ? await getPassiveGroupContext(remoteJid, 25)
+              : [];
+
             const { replyText, filesToSend } = await processUserMessage({
               user,
               userText,
@@ -590,6 +717,7 @@ async function connectWhatsApp() {
               isGroup,
               groupJid: isGroup ? remoteJid : null,
               quotedContext,
+              passiveGroupContext,
             });
 
             if (replyText) {
@@ -696,7 +824,10 @@ async function bootstrap() {
     },
   });
 
+  setWakeWordRefresher(refreshWakeWordCache);
+
   await ensureSuperAdminSeeded();
+  await Promise.all([refreshWakeWordCache(), refreshScheduleCache()]);
   startMemoryScheduler();
   await connectWhatsApp();
 }
