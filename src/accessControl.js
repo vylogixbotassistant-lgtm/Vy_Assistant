@@ -4,6 +4,10 @@ import {
   getDriveFileMetadata,
   resolveOrCreateFolderByNameOrId,
 } from './services/googleDrive.js';
+import {
+  normalizeGoogleAccount,
+  resolveAccountConfig,
+} from './services/googleAuth.js';
 
 let adminNotifier = null;
 
@@ -75,7 +79,7 @@ export async function ensureSuperAdminSeeded() {
       name: 'Zaqi',
       role: 'super_admin',
       is_active: true,
-      allowed_drive_folder_id: process.env.MAIN_DRIVE_FOLDER_ID || null,
+      allowed_drive_folder_id: resolveAccountConfig('acc1').rootFolderId || null,
       allowed_drive_folder_name: 'Drive Utama',
       can_view: true,
       can_upload: true,
@@ -121,7 +125,7 @@ export async function authorizeIncomingUser(phoneNumber) {
       name: 'Zaqi',
       role: 'super_admin',
       is_active: true,
-      allowed_drive_folder_id: process.env.MAIN_DRIVE_FOLDER_ID || null,
+      allowed_drive_folder_id: resolveAccountConfig('acc1').rootFolderId || null,
       allowed_drive_folder_name: 'Drive Utama',
       can_view: true,
       can_upload: true,
@@ -283,6 +287,7 @@ export async function grantMemberAccess({
   phone_number,
   name,
   folder_name_or_id,
+  account = 'acc1',
   can_view = true,
   can_upload = true,
   can_edit = false,
@@ -300,8 +305,13 @@ export async function grantMemberAccess({
     throw new Error('Nama member wajib diisi.');
   }
 
-  const mainDriveId = process.env.MAIN_DRIVE_FOLDER_ID;
-  const folder = await resolveOrCreateFolderByNameOrId(mainDriveId, folder_name_or_id);
+  const resolvedAcc = normalizeGoogleAccount(account);
+  const accConfig = resolveAccountConfig(resolvedAcc);
+  const folder = await resolveOrCreateFolderByNameOrId(
+    accConfig.rootFolderId || null,
+    folder_name_or_id,
+    resolvedAcc
+  );
 
   const numericHours =
     duration_hours !== null && duration_hours !== undefined && duration_hours !== ''

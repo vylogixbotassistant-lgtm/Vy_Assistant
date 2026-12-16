@@ -1,86 +1,9 @@
-import 'dotenv/config';
-import fs from 'node:fs';
-import path from 'node:path';
-import { google } from 'googleapis';
+import {
+  extractGoogleResourceId,
+  getGoogleClients,
+} from './googleAuth.js';
 
-const SCOPES = [
-  'https://www.googleapis.com/auth/spreadsheets',
-  'https://www.googleapis.com/auth/drive',
-];
-
-function createOAuthClient() {
-  const clientId = process.env.GOOGLE_OAUTH_CLIENT_ID?.trim();
-  const clientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim();
-  const refreshToken = process.env.GOOGLE_OAUTH_REFRESH_TOKEN?.trim();
-
-  if (clientId && clientSecret && refreshToken) {
-    const oauth2Client = new google.auth.OAuth2(clientId, clientSecret);
-    oauth2Client.setCredentials({ refresh_token: refreshToken });
-    return oauth2Client;
-  }
-  return null;
-}
-
-/**
- * Builds GoogleAuth supporting both raw JSON string (`GOOGLE_SERVICE_ACCOUNT_JSON` for Render),
- * local key file path (`GOOGLE_APPLICATION_CREDENTIALS`), or OAuth2 fallback.
- * @returns {import('googleapis').Auth.GoogleAuth | import('googleapis').Auth.OAuth2Client}
- */
-function createGoogleAuth() {
-  const rawJson = process.env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim();
-  if (rawJson) {
-    let credentials;
-    try {
-      credentials = JSON.parse(rawJson);
-    } catch (error) {
-      throw new Error(`GOOGLE_SERVICE_ACCOUNT_JSON tidak valid JSON: ${error.message}`);
-    }
-    if (typeof credentials.private_key === 'string') {
-      credentials.private_key = credentials.private_key.replace(/\\n/g, '\n');
-    }
-    return new google.auth.GoogleAuth({
-      credentials,
-      scopes: SCOPES,
-    });
-  }
-
-  const keyFilePath = path.resolve(
-    process.cwd(),
-    process.env.GOOGLE_APPLICATION_CREDENTIALS || './service-account.json'
-  );
-
-  if (fs.existsSync(keyFilePath)) {
-    return new google.auth.GoogleAuth({
-      keyFile: keyFilePath,
-      scopes: SCOPES,
-    });
-  }
-
-  const oauthFallback = createOAuthClient();
-  if (oauthFallback) {
-    return oauthFallback;
-  }
-
-  return new google.auth.GoogleAuth({
-    keyFile: keyFilePath,
-    scopes: SCOPES,
-  });
-}
-
-export const googleAuth = createGoogleAuth();
-
-/**
- * Creates Google Drive auth preferring OAuth2 (user's 400 GB quota) when configured,
- * falling back to Service Account auth when OAuth2 env vars are absent.
- * @returns {import('googleapis').Auth.OAuth2Client | import('googleapis').Auth.GoogleAuth}
- */
-export function createDriveAuth() {
-  return createOAuthClient() || googleAuth;
-}
-
-export const googleDriveAuth = createDriveAuth();
-
-const sheets = google.sheets({ version: 'v4', auth: googleAuth });
+export { extractGoogleResourceId, getGoogleClients };
 
 /**
  * Extracts a clean tab title from a tabName or A1 range string.
@@ -143,11 +66,29 @@ function parseStartRow(range) {
 }
 
 /**
+ * Resolves the target spreadsheet ID from an explicit ID/URL or the account's defaultSheetId.
+ * @param {string|null|undefined} sheetIdOrUrl
+ * @param {string} defaultSheetId
+ * @param {string} account
+ * @returns {string}
+ */
+function resolveTargetSheetId(sheetIdOrUrl, defaultSheetId, account) {
+  const resolved = extractGoogleResourceId(sheetIdOrUrl) || defaultSheetId;
+  if (!resolved) {
+    throw new Error(
+      `Spreadsheet ID untuk ${account === 'acc2' ? 'Akun Baru (acc2)' : 'Akun Utama (acc1)'} belum dikonfigurasi.`
+    );
+  }
+  return resolved;
+}
+
+/**
  * Fetches sheet metadata (sheetId gid and title) for a spreadsheet.
+ * @param {import('googleapis').sheets_v4.Sheets} sheets
  * @param {string} sheetId
  * @returns {Promise<Array<{ sheetId: number, title: string }>>}
  */
-async function getSheetMetadata(sheetId) {
+async function getSheetMetadata(sheets, sheetId) {
   try {
     const meta = await sheets.spreadsheets.get({
       spreadsheetId: sheetId,
@@ -166,25 +107,27 @@ async function getSheetMetadata(sheetId) {
 
 /**
  * Fetches available sheet tab names to provide helpful diagnostics on range errors.
+ * @param {import('googleapis').sheets_v4.Sheets} sheets
  * @param {string} sheetId
  * @returns {Promise<string[]>}
  */
-async function getAvailableTabs(sheetId) {
-  const sheetsMeta = await getSheetMetadata(sheetId);
+async function getAvailableTabs(sheets, sheetId) {
+  const sheetsMeta = await getSheetMetadata(sheets, sheetId);
   return sheetsMeta.map((item) => item.title);
 }
 
 /**
  * Lists all sheet tab titles in the spreadsheet.
- * @param {string} sheetId
+ * @param {string|null} [sheetId=null]
+ * @param {'acc1'|'acc2'} [account='acc1']
  * @returns {Promise<Array<{ sheetId: number, title: string }>>}
  */
-export async function listSheetTabs(sheetId) {
-  if (!sheetId) {
-    throw new Error('MAIN_SHEET_ID belum dikonfigurasi.');
-  }
+export async function listSheetTabs(sheetId = null, account = 'acc1') {
+  const { sheets, defaultSheetId, account: resolvedAcc } = getGoogleClients(account);
+  const targetId = resolveTargetSheetId(sheetId, defaultSheetId, resolvedAcc);
+
   const meta = await sheets.spreadsheets.get({
-    spreadsheetId: sheetId,
+    spreadsheetId: targetId,
     fields: 'sheets.properties(sheetId,title)',
   });
   return (meta.data.sheets || [])
@@ -197,19 +140,19 @@ export async function listSheetTabs(sheetId) {
 
 /**
  * Creates a new tab in the spreadsheet via batchUpdate (addSheet) and populates row 1 with headers.
- * @param {string} sheetId
+ * @param {string|null} sheetId
  * @param {string} tabName
  * @param {string[]} [headersArray=[]]
- * @returns {Promise<{ sheetId: number|null|undefined, title: string, headers: string[] }>}
+ * @param {'acc1'|'acc2'} [account='acc1']
+ * @returns {Promise<{ sheetId: number|null|undefined, title: string, headers: string[], spreadsheetId: string }>}
  */
-export async function createSheetTab(sheetId, tabName, headersArray = []) {
-  if (!sheetId) {
-    throw new Error('MAIN_SHEET_ID belum dikonfigurasi.');
-  }
+export async function createSheetTab(sheetId = null, tabName, headersArray = [], account = 'acc1') {
+  const { sheets, defaultSheetId, account: resolvedAcc } = getGoogleClients(account);
+  const targetId = resolveTargetSheetId(sheetId, defaultSheetId, resolvedAcc);
   const cleanTab = extractTabName(tabName);
 
   const batchRes = await sheets.spreadsheets.batchUpdate({
-    spreadsheetId: sheetId,
+    spreadsheetId: targetId,
     requestBody: {
       requests: [
         {
@@ -230,7 +173,7 @@ export async function createSheetTab(sheetId, tabName, headersArray = []) {
 
   if (cleanHeaders.length > 0) {
     await sheets.spreadsheets.values.update({
-      spreadsheetId: sheetId,
+      spreadsheetId: targetId,
       range: `${formatTabForA1(cleanTab)}!A1`,
       valueInputOption: 'USER_ENTERED',
       requestBody: {
@@ -240,6 +183,7 @@ export async function createSheetTab(sheetId, tabName, headersArray = []) {
   }
 
   return {
+    spreadsheetId: targetId,
     sheetId: createdProps?.sheetId,
     title: createdProps?.title || cleanTab,
     headers: cleanHeaders,
@@ -247,16 +191,104 @@ export async function createSheetTab(sheetId, tabName, headersArray = []) {
 }
 
 /**
+ * Creates a brand-new Google Spreadsheet under the selected account (and moves it to rootFolderId if set).
+ * @param {string} title
+ * @param {string[]} [tabNames=[]]
+ * @param {'acc1'|'acc2'} [account='acc1']
+ * @returns {Promise<{ spreadsheetId: string, title: string, spreadsheetUrl: string, tabs: string[] }>}
+ */
+export async function createSpreadsheet(title, tabNames = [], account = 'acc1') {
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) {
+    throw new Error('Judul spreadsheet baru tidak boleh kosong.');
+  }
+
+  const { sheets, drive, rootFolderId } = getGoogleClients(account);
+  const cleanTabs = Array.isArray(tabNames)
+    ? tabNames.map((t) => String(t || '').trim()).filter(Boolean)
+    : [];
+
+  const requestBody = {
+    properties: { title: cleanTitle },
+    ...(cleanTabs.length > 0
+      ? {
+          sheets: cleanTabs.map((t) => ({ properties: { title: t } })),
+        }
+      : {}),
+  };
+
+  const res = await sheets.spreadsheets.create({
+    requestBody,
+    fields: 'spreadsheetId,spreadsheetUrl,properties.title,sheets.properties.title',
+  });
+
+  const spreadsheetId = res.data.spreadsheetId;
+  if (spreadsheetId && rootFolderId) {
+    try {
+      const fileMeta = await drive.files.get({
+        fileId: spreadsheetId,
+        fields: 'parents',
+        supportsAllDrives: true,
+      });
+      const previousParents = (fileMeta.data.parents || []).join(',');
+      await drive.files.update({
+        fileId: spreadsheetId,
+        addParents: rootFolderId,
+        ...(previousParents ? { removeParents: previousParents } : {}),
+        fields: 'id, parents',
+        supportsAllDrives: true,
+      });
+    } catch {
+      // Spreadsheet still exists in account root Drive even if moving parent fails.
+    }
+  }
+
+  return {
+    spreadsheetId,
+    title: res.data.properties?.title || cleanTitle,
+    spreadsheetUrl: res.data.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}`,
+    tabs: (res.data.sheets || []).map((s) => s.properties?.title).filter(Boolean),
+  };
+}
+
+/**
+ * Checks access to a Google Spreadsheet (title, tabs, URL) using the specified account.
+ * @param {string|null} [sheetId=null]
+ * @param {'acc1'|'acc2'} [account='acc1']
+ * @returns {Promise<{ accessible: boolean, spreadsheetId: string, title: string, spreadsheetUrl: string, tabs: string[], account: string, label: string }>}
+ */
+export async function checkSheetAccess(sheetId = null, account = 'acc1') {
+  const { sheets, defaultSheetId, account: resolvedAcc, label } = getGoogleClients(account);
+  const targetId = resolveTargetSheetId(sheetId, defaultSheetId, resolvedAcc);
+
+  const meta = await sheets.spreadsheets.get({
+    spreadsheetId: targetId,
+    fields: 'spreadsheetId,spreadsheetUrl,properties.title,sheets.properties.title',
+  });
+
+  return {
+    accessible: true,
+    account: resolvedAcc,
+    label,
+    spreadsheetId: meta.data.spreadsheetId || targetId,
+    title: meta.data.properties?.title || '(Tanpa Judul)',
+    spreadsheetUrl: meta.data.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${targetId}`,
+    tabs: (meta.data.sheets || []).map((s) => s.properties?.title).filter(Boolean),
+  };
+}
+
+/**
  * Appends a single row to the specified Google Sheet tab.
- * @param {string} sheetId
+ * @param {string|null} sheetId
  * @param {string} tabName
  * @param {Array<string|number|boolean>} valuesArray
- * @returns {Promise<{ updatedRange: string|null|undefined, updatedRows: number, values: Array<string|number|boolean> }>}
+ * @param {'acc1'|'acc2'} [account='acc1']
+ * @returns {Promise<{ spreadsheetId: string, updatedRange: string|null|undefined, updatedRows: number, values: Array<string|number|boolean> }>}
  */
-export async function appendSheetRow(sheetId, tabName, valuesArray) {
-  if (!sheetId) {
-    throw new Error('MAIN_SHEET_ID belum dikonfigurasi untuk tenant ini.');
-  }
+export async function appendSheetRow(sheetId = null, tabName, valuesArray, account = 'acc1') {
+  const { sheets, defaultSheetId, account: resolvedAcc } = getGoogleClients(account);
+  const targetId = resolveTargetSheetId(sheetId, defaultSheetId, resolvedAcc);
+
   if (!Array.isArray(valuesArray) || valuesArray.length === 0) {
     throw new Error('valuesArray harus berupa array yang tidak kosong.');
   }
@@ -265,7 +297,7 @@ export async function appendSheetRow(sheetId, tabName, valuesArray) {
 
   try {
     const response = await sheets.spreadsheets.values.append({
-      spreadsheetId: sheetId,
+      spreadsheetId: targetId,
       range: targetRange,
       valueInputOption: 'USER_ENTERED',
       insertDataOption: 'INSERT_ROWS',
@@ -275,27 +307,30 @@ export async function appendSheetRow(sheetId, tabName, valuesArray) {
     });
 
     return {
+      spreadsheetId: targetId,
       updatedRange: response.data.updates?.updatedRange,
       updatedRows: response.data.updates?.updatedRows ?? 1,
       values: valuesArray,
     };
   } catch (error) {
-    const tabs = await getAvailableTabs(sheetId);
+    const tabs = await getAvailableTabs(sheets, targetId);
     const tabHint = tabs.length > 0 ? ` Tab yang tersedia: ${tabs.join(', ')}.` : '';
-    throw new Error(`Gagal menulis ke Google Sheet (${targetRange}): ${error.message}.${tabHint}`);
+    error.message = `Gagal menulis ke Google Sheet (${targetRange}): ${error.message}.${tabHint}`;
+    throw error;
   }
 }
 
 /**
  * Reads rows from the specified Google Sheet range and includes 1-indexed row numbers.
- * @param {string} sheetId
+ * @param {string|null} sheetId
  * @param {string} range
+ * @param {'acc1'|'acc2'} [account='acc1']
  * @returns {Promise<string[]>}
  */
-export async function readSheetRows(sheetId, range) {
-  if (!sheetId) {
-    throw new Error('MAIN_SHEET_ID belum dikonfigurasi untuk tenant ini.');
-  }
+export async function readSheetRows(sheetId = null, range, account = 'acc1') {
+  const { sheets, defaultSheetId, account: resolvedAcc } = getGoogleClients(account);
+  const targetId = resolveTargetSheetId(sheetId, defaultSheetId, resolvedAcc);
+
   const cleanRange = String(range || '').trim();
   if (!cleanRange) {
     throw new Error('Parameter range tidak boleh kosong.');
@@ -303,7 +338,7 @@ export async function readSheetRows(sheetId, range) {
 
   try {
     const response = await sheets.spreadsheets.values.get({
-      spreadsheetId: sheetId,
+      spreadsheetId: targetId,
       range: cleanRange,
     });
     const rows = response.data.values || [];
@@ -311,23 +346,24 @@ export async function readSheetRows(sheetId, range) {
 
     return rows.map((row, index) => `Row ${startRow + index}: ${JSON.stringify(row)}`);
   } catch (error) {
-    const tabs = await getAvailableTabs(sheetId);
+    const tabs = await getAvailableTabs(sheets, targetId);
     const tabHint = tabs.length > 0 ? ` Tab yang tersedia: ${tabs.join(', ')}.` : '';
-    throw new Error(`Gagal membaca Google Sheet (${cleanRange}): ${error.message}.${tabHint}`);
+    error.message = `Gagal membaca Google Sheet (${cleanRange}): ${error.message}.${tabHint}`;
+    throw error;
   }
 }
 
 /**
  * Deletes a 1-indexed row from the specified tab (rejects rowNumber <= 1 to protect headers).
- * @param {string} sheetId
+ * @param {string|null} sheetId
  * @param {string} tabName
  * @param {number} rowNumber
- * @returns {Promise<{ deletedTab: string, deletedRow: number, sheetGid: number }>}
+ * @param {'acc1'|'acc2'} [account='acc1']
+ * @returns {Promise<{ spreadsheetId: string, deletedTab: string, deletedRow: number, sheetGid: number }>}
  */
-export async function deleteSheetRow(sheetId, tabName, rowNumber) {
-  if (!sheetId) {
-    throw new Error('MAIN_SHEET_ID belum dikonfigurasi untuk tenant ini.');
-  }
+export async function deleteSheetRow(sheetId = null, tabName, rowNumber, account = 'acc1') {
+  const { sheets, defaultSheetId, account: resolvedAcc } = getGoogleClients(account);
+  const targetId = resolveTargetSheetId(sheetId, defaultSheetId, resolvedAcc);
 
   const parsedRow = Number(rowNumber);
   if (!Number.isInteger(parsedRow) || parsedRow <= 1) {
@@ -337,7 +373,7 @@ export async function deleteSheetRow(sheetId, tabName, rowNumber) {
   }
 
   const targetTab = extractTabName(tabName);
-  const sheetsMeta = await getSheetMetadata(sheetId);
+  const sheetsMeta = await getSheetMetadata(sheets, targetId);
   const matchedSheet =
     sheetsMeta.find((item) => item.title === targetTab) ||
     sheetsMeta.find((item) => item.title.toLowerCase() === targetTab.toLowerCase());
@@ -350,7 +386,7 @@ export async function deleteSheetRow(sheetId, tabName, rowNumber) {
   }
 
   await sheets.spreadsheets.batchUpdate({
-    spreadsheetId: sheetId,
+    spreadsheetId: targetId,
     requestBody: {
       requests: [
         {
@@ -368,6 +404,7 @@ export async function deleteSheetRow(sheetId, tabName, rowNumber) {
   });
 
   return {
+    spreadsheetId: targetId,
     deletedTab: matchedSheet.title,
     deletedRow: parsedRow,
     sheetGid: matchedSheet.sheetId,
@@ -376,16 +413,22 @@ export async function deleteSheetRow(sheetId, tabName, rowNumber) {
 
 /**
  * Updates values in a specific 1-indexed row of a Google Sheet tab.
- * @param {string} sheetId
+ * @param {string|null} sheetId
  * @param {string} tabName
  * @param {number} rowNumber
  * @param {Array<string|number|boolean>} valuesArray
- * @returns {Promise<{ updatedRange: string|null|undefined, updatedRows: number, rowNumber: number, values: Array<string|number|boolean> }>}
+ * @param {'acc1'|'acc2'} [account='acc1']
+ * @returns {Promise<{ spreadsheetId: string, updatedRange: string|null|undefined, updatedRows: number, rowNumber: number, values: Array<string|number|boolean> }>}
  */
-export async function updateSheetRow(sheetId, tabName, rowNumber, valuesArray) {
-  if (!sheetId) {
-    throw new Error('MAIN_SHEET_ID belum dikonfigurasi untuk tenant ini.');
-  }
+export async function updateSheetRow(
+  sheetId = null,
+  tabName,
+  rowNumber,
+  valuesArray,
+  account = 'acc1'
+) {
+  const { sheets, defaultSheetId, account: resolvedAcc } = getGoogleClients(account);
+  const targetId = resolveTargetSheetId(sheetId, defaultSheetId, resolvedAcc);
 
   const parsedRow = Number(rowNumber);
   if (!Number.isInteger(parsedRow) || parsedRow < 1) {
@@ -400,7 +443,7 @@ export async function updateSheetRow(sheetId, tabName, rowNumber, valuesArray) {
 
   try {
     const response = await sheets.spreadsheets.values.update({
-      spreadsheetId: sheetId,
+      spreadsheetId: targetId,
       range: targetRange,
       valueInputOption: 'USER_ENTERED',
       requestBody: {
@@ -409,14 +452,16 @@ export async function updateSheetRow(sheetId, tabName, rowNumber, valuesArray) {
     });
 
     return {
+      spreadsheetId: targetId,
       updatedRange: response.data.updatedRange,
       updatedRows: response.data.updatedRows ?? 1,
       rowNumber: parsedRow,
       values: valuesArray,
     };
   } catch (error) {
-    const tabs = await getAvailableTabs(sheetId);
+    const tabs = await getAvailableTabs(sheets, targetId);
     const tabHint = tabs.length > 0 ? ` Tab yang tersedia: ${tabs.join(', ')}.` : '';
-    throw new Error(`Gagal memperbarui Google Sheet (${targetRange}): ${error.message}.${tabHint}`);
+    error.message = `Gagal memperbarui Google Sheet (${targetRange}): ${error.message}.${tabHint}`;
+    throw error;
   }
 }

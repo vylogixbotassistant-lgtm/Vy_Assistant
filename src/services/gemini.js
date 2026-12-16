@@ -45,8 +45,10 @@ import {
   listMembersAndLogs,
   lockdownAllMembers,
   logActivity,
+  normalizePhoneNumber,
   revokeMemberAccess,
 } from '../accessControl.js';
+import { findSentMessageKey, listSentMessages } from './waMessageStore.js';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
@@ -83,9 +85,18 @@ async function generateContentWithRetry(params) {
 }
 
 let groupLister = null;
+let waMessageHandlers = null;
 
 export function setGroupLister(listerFn) {
   groupLister = typeof listerFn === 'function' ? listerFn : null;
+}
+
+/**
+ * Registers WhatsApp send/edit/delete handlers powered by active Baileys socket.
+ * @param {{ sendMessage: Function, editMessage: Function, deleteMessage: Function }} handlers
+ */
+export function setWaMessageHandlers(handlers) {
+  waMessageHandlers = handlers && typeof handlers === 'object' ? handlers : null;
 }
 
 const MIME_TO_EXT = {
@@ -396,6 +407,100 @@ const LIST_GROUPS_TOOL = {
   },
 };
 
+const SEND_WA_MESSAGE_TOOL = {
+  name: 'send_whatsapp_message',
+  description:
+    'Mengirim pesan teks WhatsApp langsung ke Group JID (@g.us) atau nomor WhatsApp tujuan tanpa perlu di-tag di grup (khusus Super Admin di chat pribadi).',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      target: {
+        type: Type.STRING,
+        description:
+          'JID grup (@g.us dari list_joined_groups), JID WA (@s.whatsapp.net), atau nomor HP tujuan (misal 08123456789 / 628123456789).',
+      },
+      text: {
+        type: Type.STRING,
+        description: 'Isi pesan teks yang akan dikirim.',
+      },
+    },
+    required: ['target', 'text'],
+  },
+};
+
+const WA_MANAGE_TOOLS = [
+  {
+    name: 'edit_whatsapp_message',
+    description:
+      'Mengedit pesan WhatsApp yang sebelumnya dikirim bot (baik lewat reply langsung di grup maupun perintah dari chat pribadi).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        new_text: {
+          type: Type.STRING,
+          description: 'Teks baru pengganti isi pesan sebelumnya.',
+        },
+        message_id: {
+          type: Type.STRING,
+          description:
+            'ID pesan yang akan diedit. Opsional jika user me-reply langsung pesan target; bisa diambil dari list_sent_messages.',
+        },
+        target_jid: {
+          type: Type.STRING,
+          description:
+            'JID chat/grup tujuan (@g.us atau @s.whatsapp.net). Opsional jika me-reply pesan target.',
+        },
+      },
+      required: ['new_text'],
+    },
+  },
+  {
+    name: 'delete_whatsapp_message',
+    description:
+      'Menghapus/menarik pesan WhatsApp (for everyone) berdasarkan reply langsung atau ID pesan dari list_sent_messages.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        message_id: {
+          type: Type.STRING,
+          description: 'ID pesan yang akan dihapus. Opsional jika user me-reply pesan target.',
+        },
+        target_jid: {
+          type: Type.STRING,
+          description: 'JID chat/grup tujuan (@g.us atau @s.whatsapp.net).',
+        },
+        from_me: {
+          type: Type.BOOLEAN,
+          description:
+            'True jika menghapus pesan milik bot (default true), false jika admin menghapus pesan anggota lain di grup.',
+        },
+        participant: {
+          type: Type.STRING,
+          description: 'JID/LID pengirim asli pesan jika from_me=false di dalam grup.',
+        },
+      },
+    },
+  },
+  {
+    name: 'list_sent_messages',
+    description:
+      'Menampilkan daftar pesan terakhir yang pernah dikirim bot (id, remoteJid, teks, waktu) untuk keperluan edit atau hapus pesan.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_jid: {
+          type: Type.STRING,
+          description: 'Opsional: filter berdasarkan JID grup (@g.us) atau nomor tujuan.',
+        },
+        limit: {
+          type: Type.INTEGER,
+          description: 'Jumlah maksimal riwayat pesan yang ditampilkan (default 10, maks 25).',
+        },
+      },
+    },
+  },
+];
+
 function buildDriveTools(isSuperAdmin) {
   return [
     {
@@ -642,10 +747,21 @@ function formatMemorySection(memoryCtx) {
 
 export function getActiveToolDeclarations({ isSuperAdmin, isGroup }) {
   if (isGroup) {
-    return [...buildDriveTools(isSuperAdmin)];
+    // In public groups, strictly disable Sheets, Admin, group-listing, send_whatsapp_message, and personal fact tools.
+    return isSuperAdmin
+      ? [...buildDriveTools(true), ...WA_MANAGE_TOOLS]
+      : [...buildDriveTools(false)];
   }
   return isSuperAdmin
-    ? [...SHEET_TOOLS, ...buildDriveTools(true), FACT_TOOL, ...ADMIN_TOOLS, LIST_GROUPS_TOOL]
+    ? [
+        ...SHEET_TOOLS,
+        ...buildDriveTools(true),
+        FACT_TOOL,
+        ...ADMIN_TOOLS,
+        LIST_GROUPS_TOOL,
+        SEND_WA_MESSAGE_TOOL,
+        ...WA_MANAGE_TOOLS,
+      ]
     : [...buildDriveTools(false), FACT_TOOL];
 }
 
@@ -714,6 +830,7 @@ export function buildSystemInstruction(user, memoryCtx, { isGroup = false, group
       '- Dengarkan Voice Note (audio/*), analisis gambar (image/*) serta dokumen PDF/teks sesuai kebutuhan diskusi grup.',
       '- Jika pesan terbaru memuat `[STATUS SISTEM LAMPIRAN AKTIF]` dan user meminta simpan/upload ke Drive, LANGSUNG panggil tool `upload_wa_file_to_drive`.',
       '- Routing Dual-Account Google: `account: "acc1"` ([Akun Utama] 400 GB) untuk kuliah/penelitian/tugas kelompok/catatan utama; `account: "acc2"` ([Akun Kedua] 5 GB) untuk proyek kedua/freelance/cadangan. Selalu sertakan label `[Akun Utama]` atau `[Akun Kedua]` pada balasan sukses Drive.',
+      '- Manajemen Pesan WA: Jika Super Admin me-reply pesan dan meminta mengedit/menghapusnya, gunakan `edit_whatsapp_message` atau `delete_whatsapp_message` (atau cek `list_sent_messages`).',
       '- JANGAN PERNAH menghapus file Google Drive secara permanen.',
       '- Jangan mengarang isi file, ID file, atau link. Selalu verifikasi melalui tool Drive bila diminta.',
     ].join('\n');
@@ -751,6 +868,7 @@ export function buildSystemInstruction(user, memoryCtx, { isGroup = false, group
     '- Gunakan create_drive_folder dan share_drive_file bila user meminta membuat folder baru atau membagikan akses file/folder Drive ke email tertentu.',
     '- Gunakan grant_member_access, revoke_member_access, lockdown_all_members, dan list_members_and_logs untuk mengelola akses WhatsApp member/tamu ke folder Drive tertentu.',
     '- Gunakan list_joined_groups bila admin meminta daftar nama grup dan Group JID (@g.us) tempat bot tergabung.',
+    '- Gunakan send_whatsapp_message untuk mengirim pesan langsung ke JID grup (@g.us) atau nomor WA tujuan tanpa perlu di-tag di grup. Gunakan list_sent_messages, edit_whatsapp_message, dan delete_whatsapp_message untuk melihat, mengedit, atau menghapus pesan yang dikirim bot.',
     '- JANGAN PERNAH menghapus file Google Drive secara permanen.',
     '- Jangan mengarang isi file, ID file, link, log, atau isi Google Sheet. Selalu verifikasi melalui tool.',
     '',
@@ -763,6 +881,7 @@ async function executeToolCall({
   args = {},
   user,
   isGroup = false,
+  quotedContext = null,
   mediaFile,
   filesToSend,
   binaryFollowUpParts,
@@ -791,6 +910,10 @@ async function executeToolCall({
       'create_drive_folder',
       'share_drive_file',
       'list_joined_groups',
+      'send_whatsapp_message',
+      'edit_whatsapp_message',
+      'delete_whatsapp_message',
+      'list_sent_messages',
     ]);
 
     const groupDisabledTools = new Set([
@@ -808,6 +931,7 @@ async function executeToolCall({
       'create_sheet_tab',
       'share_drive_file',
       'list_joined_groups',
+      'send_whatsapp_message',
       'save_user_fact',
     ]);
 
@@ -983,6 +1107,113 @@ async function executeToolCall({
           success: true,
           totalGroups: groups.length,
           groups,
+        };
+      }
+
+      case 'send_whatsapp_message': {
+        if (!waMessageHandlers?.sendMessage) {
+          return { success: false, error: 'Handler kirim pesan WhatsApp belum tersedia.' };
+        }
+        const rawTarget = String(args.target || '').trim();
+        const textToSend = String(args.text || '').trim();
+        if (!rawTarget || !textToSend) {
+          return { success: false, error: 'target dan text wajib diisi.' };
+        }
+        const targetJid = rawTarget.includes('@')
+          ? rawTarget
+          : `${normalizePhoneNumber(rawTarget)}@s.whatsapp.net`;
+        if (!targetJid || targetJid.startsWith('@')) {
+          return { success: false, error: 'Nomor atau JID tujuan tidak valid.' };
+        }
+        const sent = await waMessageHandlers.sendMessage({ targetJid, text: textToSend });
+        return {
+          success: true,
+          targetJid,
+          messageId: sent?.key?.id || null,
+          text: textToSend,
+        };
+      }
+
+      case 'list_sent_messages': {
+        const items = await listSentMessages({
+          remoteJid: args.target_jid || null,
+          limit: args.limit || 10,
+        });
+        return {
+          success: true,
+          total: items.length,
+          messages: items,
+        };
+      }
+
+      case 'edit_whatsapp_message': {
+        if (!waMessageHandlers?.editMessage) {
+          return { success: false, error: 'Handler edit pesan WhatsApp belum tersedia.' };
+        }
+        const newText = String(args.new_text || '').trim();
+        if (!newText) {
+          return { success: false, error: 'new_text tidak boleh kosong.' };
+        }
+        const messageId = String(args.message_id || quotedContext?.messageId || '').trim();
+        const targetJid = String(args.target_jid || quotedContext?.jid || '').trim();
+        if (!messageId) {
+          return {
+            success: false,
+            error:
+              'message_id tidak ditemukan. Reply pesan yang ingin diedit atau panggil list_sent_messages terlebih dahulu.',
+          };
+        }
+        const storedKey = await findSentMessageKey(messageId, targetJid || null);
+        const key = storedKey || {
+          id: messageId,
+          remoteJid: targetJid,
+          fromMe: true,
+        };
+        if (!key.remoteJid) {
+          return { success: false, error: 'target_jid wajib diisi atau reply langsung ke pesan target.' };
+        }
+        await waMessageHandlers.editMessage({ key, text: newText });
+        return {
+          success: true,
+          editedMessageId: key.id,
+          remoteJid: key.remoteJid,
+          newText,
+        };
+      }
+
+      case 'delete_whatsapp_message': {
+        if (!waMessageHandlers?.deleteMessage) {
+          return { success: false, error: 'Handler hapus pesan WhatsApp belum tersedia.' };
+        }
+        const messageId = String(args.message_id || quotedContext?.messageId || '').trim();
+        const targetJid = String(args.target_jid || quotedContext?.jid || '').trim();
+        if (!messageId) {
+          return {
+            success: false,
+            error:
+              'message_id tidak ditemukan. Reply pesan yang ingin dihapus atau panggil list_sent_messages terlebih dahulu.',
+          };
+        }
+        const storedKey = await findSentMessageKey(messageId, targetJid || null);
+        const fromMe = args.from_me ?? (storedKey ? storedKey.fromMe : quotedContext?.fromMe ?? true);
+        const participant =
+          args.participant || storedKey?.participant || (!fromMe ? quotedContext?.participant : null);
+        const key = storedKey && fromMe
+          ? storedKey
+          : {
+              id: messageId,
+              remoteJid: targetJid || storedKey?.remoteJid,
+              fromMe: Boolean(fromMe),
+              ...(participant ? { participant } : {}),
+            };
+        if (!key.remoteJid) {
+          return { success: false, error: 'target_jid wajib diisi atau reply langsung ke pesan target.' };
+        }
+        await waMessageHandlers.deleteMessage({ key });
+        return {
+          success: true,
+          deletedMessageId: key.id,
+          remoteJid: key.remoteJid,
         };
       }
 
@@ -1354,6 +1585,7 @@ export async function processUserMessage({
   mediaFile = null,
   isGroup = false,
   groupJid = null,
+  quotedContext = null,
 }) {
   if (!process.env.GEMINI_API_KEY) {
     throw new Error('GEMINI_API_KEY belum diisi di environment variables.');
@@ -1396,11 +1628,16 @@ export async function processUserMessage({
       ? `[STATUS SISTEM LAMPIRAN AKTIF]: File fisik "${originalName}" (${baseMime}, ${mediaFile.buffer.length} byte) BENAR-BENAR TERLAMPIR pada pesan terbaru ini. Jika user meminta simpan/upload, WAJIB langsung panggil tool upload_wa_file_to_drive sekarang.`
       : '';
 
+  const quotedBanner = quotedContext?.messageId
+    ? `[METADATA PESAN YANG DI-REPLY]: messageId="${quotedContext.messageId}", jid="${quotedContext.jid}", fromMe=${Boolean(quotedContext.fromMe)}${quotedContext.participant ? `, participant="${quotedContext.participant}"` : ''}${quotedContext.quotedText ? `, isi="${quotedContext.quotedText.slice(0, 200)}"` : ''}`
+    : '';
+
   const currentUserParts = [
     {
       text:
         [
           runtimeMediaBanner,
+          quotedBanner,
           historyUserText,
           mediaFile && !cleanText
             ? '(User mengirim lampiran tanpa caption teks. Analisis isinya dan tanggapi atau proses sesuai konteks.)'
@@ -1481,6 +1718,7 @@ export async function processUserMessage({
         args: fc.args,
         user,
         isGroup,
+        quotedContext,
         mediaFile,
         filesToSend,
         binaryFollowUpParts,

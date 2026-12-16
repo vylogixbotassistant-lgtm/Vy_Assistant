@@ -22,7 +22,13 @@ import {
   setAdminNotifier,
 } from './accessControl.js';
 import { startMemoryScheduler } from './memoryManager.js';
-import { processUserMessage, setGroupLister } from './services/gemini.js';
+import { processUserMessage, setGroupLister, setWaMessageHandlers } from './services/gemini.js';
+import { resolveAccountConfig } from './services/googleAuth.js';
+import {
+  recordSentMessage,
+  removeSentMessage,
+  updateSentMessageText,
+} from './services/waMessageStore.js';
 
 const logger = pino({ level: 'silent' });
 
@@ -66,24 +72,44 @@ let isWaConnected = false;
 let activeSock = null;
 const userProcessingQueues = new Map();
 
+const DEFAULT_BOT_WAKE_WORDS = [
+  'lolo',
+  'vy',
+  'vy_assistant',
+  'my_assisten',
+  'asisten',
+  'bot',
+];
+
 function stripJidDevice(jid) {
   if (!jid) return '';
   return String(jid).trim().replace(/:\d+(?=@)/, '');
 }
 
 /**
- * Extracts bot JID, LID, and normalized phone digits from active Baileys socket user.
+ * Extracts the user/ID portion before `:` and `@` from a WhatsApp JID or LID.
+ * @param {string} jid
+ * @returns {string}
+ */
+export function extractJidUserPart(jid) {
+  if (!jid) return '';
+  return String(jid).trim().split('@')[0].split(':')[0];
+}
+
+/**
+ * Extracts bot JID, LID, user parts, and normalized phone digits from active Baileys socket user.
  * @param {object} sock
- * @returns {{ botJid: string, botLid: string, botPhone: string, botLidUser: string }}
+ * @returns {{ botJid: string, botLid: string, botPhone: string, botUserPart: string, botLidUser: string }}
  */
 export function getBotIdentities(sock) {
   const botJid = stripJidDevice(sock?.user?.id || '');
   const botLid = stripJidDevice(sock?.user?.lid || '');
+  const botUserPart = extractJidUserPart(sock?.user?.id || '');
+  const botLidUser = extractJidUserPart(sock?.user?.lid || '');
   const botPhone = normalizePhoneNumber(
     sock?.user?.phoneNumber || sock?.user?.id || process.env.MAIN_WA_NUMBER || ''
   );
-  const botLidUser = botLid ? botLid.split('@')[0] : '';
-  return { botJid, botLid, botPhone, botLidUser };
+  return { botJid, botLid, botPhone, botUserPart, botLidUser };
 }
 
 /**
@@ -98,19 +124,51 @@ export function parseAllowedGroupJids(rawEnv = process.env.ALLOWED_GROUP_JIDS) {
     .filter(Boolean);
 }
 
+/**
+ * Returns merged default and env-configured wake words for group trigger without @mention.
+ * @param {string} [rawEnv]
+ * @returns {string[]}
+ */
+export function parseBotWakeWords(rawEnv = process.env.BOT_WAKE_WORDS) {
+  const custom = String(rawEnv || '')
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  return [...new Set([...DEFAULT_BOT_WAKE_WORDS, ...custom])];
+}
+
+/**
+ * Checks whether text/caption contains any configured bot wake word on word boundaries.
+ * @param {string} text
+ * @param {string[]} [wakeWords]
+ * @returns {boolean}
+ */
+export function hasBotWakeWord(text, wakeWords = parseBotWakeWords()) {
+  const cleanText = String(text || '').trim();
+  if (!cleanText || !Array.isArray(wakeWords) || wakeWords.length === 0) {
+    return false;
+  }
+  const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = wakeWords.map(escapeRegex).join('|');
+  const regex = new RegExp(`(?:^|[^a-z0-9_])(?:${pattern})(?:$|[^a-z0-9_])`, 'i');
+  return regex.test(cleanText);
+}
+
 function matchesBotIdentity(candidateJid, botIds) {
   const clean = stripJidDevice(candidateJid);
   if (!clean) return false;
   if (botIds?.botJid && clean === botIds.botJid) return true;
   if (botIds?.botLid && clean === botIds.botLid) return true;
 
+  const userPart = extractJidUserPart(candidateJid);
+  if (botIds?.botUserPart && userPart && userPart === botIds.botUserPart) return true;
+  if (botIds?.botLidUser && userPart && userPart === botIds.botLidUser) return true;
+
   if (!clean.endsWith('@lid')) {
     const digits = normalizePhoneNumber(clean);
     if (botIds?.botPhone && digits && digits === botIds.botPhone) return true;
   }
 
-  const userPart = clean.split('@')[0];
-  if (botIds?.botLidUser && userPart && userPart === botIds.botLidUser) return true;
   return false;
 }
 
@@ -143,12 +201,14 @@ export function extractRawTextAndContextInfo(message) {
 }
 
 /**
- * Checks whether a group message explicitly mentions/tags the bot or replies to a bot message.
+ * Checks whether a group message explicitly mentions/tags the bot, replies to a bot message,
+ * or calls the bot using a wake word.
  * @param {import('@whiskeysockets/baileys').WAMessage} msg
- * @param {{ botJid: string, botLid: string, botPhone: string, botLidUser: string }} botIds
+ * @param {{ botJid: string, botLid: string, botPhone: string, botUserPart?: string, botLidUser: string }} botIds
+ * @param {string[]} [wakeWords]
  * @returns {boolean}
  */
-export function isGroupMessageTriggered(msg, botIds) {
+export function isGroupMessageTriggered(msg, botIds, wakeWords = parseBotWakeWords()) {
   const { rawText, contextInfo } = extractRawTextAndContextInfo(msg?.message);
 
   const mentionedJids = Array.isArray(contextInfo?.mentionedJid)
@@ -169,7 +229,100 @@ export function isGroupMessageTriggered(msg, botIds) {
     contextInfo?.quotedMessage && matchesBotIdentity(contextInfo?.participant, botIds)
   );
 
-  return isMentionedInContext || hasPhoneTag || hasLidTag || isReplyToBot;
+  const hasWakeWord = hasBotWakeWord(text, wakeWords);
+
+  return isMentionedInContext || hasPhoneTag || hasLidTag || isReplyToBot || hasWakeWord;
+}
+
+/**
+ * Extracts quoted/replied message metadata (`stanzaId`, `jid`, `fromMe`, `participant`) if present.
+ * @param {import('@whiskeysockets/baileys').WAMessage} msg
+ * @param {object} botIds
+ * @returns {{ messageId: string, jid: string, fromMe: boolean, participant: string|null, quotedText: string }|null}
+ */
+export function extractQuotedContext(msg, botIds) {
+  const { contextInfo } = extractRawTextAndContextInfo(msg?.message);
+  if (!contextInfo?.stanzaId) return null;
+
+  const qMsg = contextInfo.quotedMessage || {};
+  const quotedText =
+    qMsg.conversation ||
+    qMsg.extendedTextMessage?.text ||
+    qMsg.imageMessage?.caption ||
+    qMsg.documentMessage?.caption ||
+    qMsg.videoMessage?.caption ||
+    '';
+
+  return {
+    messageId: String(contextInfo.stanzaId),
+    jid: String(msg?.key?.remoteJid || ''),
+    fromMe: matchesBotIdentity(contextInfo.participant, botIds),
+    participant: contextInfo.participant ? String(contextInfo.participant) : null,
+    quotedText: String(quotedText || '').trim(),
+  };
+}
+
+/**
+ * Resolves group sender phone number, converting `@lid` participants via `participantAlt`,
+ * `sock.signalRepository.lidMapping.getPNForLID()`, or `sock.groupMetadata(remoteJid)` fallback.
+ * @param {object} sock
+ * @param {import('@whiskeysockets/baileys').WAMessage} msg
+ * @returns {Promise<string>}
+ */
+export async function resolveGroupSenderPhone(sock, msg) {
+  const key = msg?.key || {};
+  const candidates = [key.participant, key.participantAlt].filter(Boolean);
+  const directSJid = candidates.find((jid) => String(jid).endsWith('@s.whatsapp.net'));
+  if (directSJid) {
+    return normalizePhoneNumber(directSJid);
+  }
+
+  const lidCandidate = candidates.find((jid) => String(jid).endsWith('@lid'));
+  if (!lidCandidate) {
+    return extractSenderPhone(key);
+  }
+
+  // 1. Try Baileys signalRepository lidMapping
+  try {
+    const lidMapping = sock?.signalRepository?.lidMapping;
+    if (lidMapping && typeof lidMapping.getPNForLID === 'function') {
+      const pn =
+        (await lidMapping.getPNForLID(lidCandidate)) ||
+        (await lidMapping.getPNForLID(stripJidDevice(lidCandidate)));
+      if (pn) {
+        const normalized = normalizePhoneNumber(pn);
+        if (normalized) return normalized;
+      }
+    }
+  } catch {
+    // Continue to groupMetadata fallback
+  }
+
+  // 2. Fallback: look up participant in sock.groupMetadata(remoteJid)
+  try {
+    if (key.remoteJid && typeof sock?.groupMetadata === 'function') {
+      const meta = await sock.groupMetadata(key.remoteJid);
+      const targetLidUser = extractJidUserPart(lidCandidate);
+      const matched = (meta?.participants || []).find(
+        (p) =>
+          (p.lid && extractJidUserPart(p.lid) === targetLidUser) ||
+          (p.id && extractJidUserPart(p.id) === targetLidUser)
+      );
+      if (matched) {
+        const pnSource =
+          matched.phoneNumber ||
+          (matched.id && String(matched.id).endsWith('@s.whatsapp.net') ? matched.id : '') ||
+          matched.jid ||
+          '';
+        const normalized = normalizePhoneNumber(pnSource);
+        if (normalized) return normalized;
+      }
+    }
+  } catch {
+    // Ignore metadata fetch errors
+  }
+
+  return '';
 }
 
 /**
@@ -386,7 +539,9 @@ async function connectWhatsApp() {
           }
         }
 
-        const senderPhone = extractSenderPhone(msg.key);
+        const senderPhone = isGroup
+          ? await resolveGroupSenderPhone(sock, msg)
+          : extractSenderPhone(msg.key);
         if (!senderPhone) {
           if (isGroup) {
             await logActivity({
@@ -418,6 +573,7 @@ async function connectWhatsApp() {
         }
 
         const queueKey = isGroup ? `group_${remoteJid}` : user.phone_number;
+        const quotedContext = extractQuotedContext(msg, botIds);
 
         await enqueueUserTask(queueKey, async () => {
           const { userText: rawUserText, mediaFile } = await extractIncomingPayload(sock, msg);
@@ -433,14 +589,16 @@ async function connectWhatsApp() {
               mediaFile,
               isGroup,
               groupJid: isGroup ? remoteJid : null,
+              quotedContext,
             });
 
             if (replyText) {
-              await sock.sendMessage(remoteJid, { text: replyText }, { quoted: msg });
+              const sentMsg = await sock.sendMessage(remoteJid, { text: replyText }, { quoted: msg });
+              await recordSentMessage({ key: sentMsg?.key, text: replyText });
             }
 
             for (const file of filesToSend) {
-              await sock.sendMessage(
+              const sentDoc = await sock.sendMessage(
                 remoteJid,
                 {
                   document: file.buffer,
@@ -449,6 +607,7 @@ async function connectWhatsApp() {
                 },
                 { quoted: msg }
               );
+              await recordSentMessage({ key: sentDoc?.key, text: `[File: ${file.name}]` });
             }
           } catch (error) {
             console.error('Error saat memproses pesan:', error);
@@ -479,15 +638,10 @@ async function connectWhatsApp() {
  * Bootstraps keep-alive HTTP server, RBAC super_admin seed, memory scheduler, and WhatsApp socket.
  */
 async function bootstrap() {
-  const hasOAuthDrive = Boolean(
-    process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() &&
-      process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() &&
-      process.env.GOOGLE_OAUTH_REFRESH_TOKEN?.trim()
-  );
+  const acc1Cfg = resolveAccountConfig('acc1');
+  const acc2Cfg = resolveAccountConfig('acc2');
   console.log(
-    hasOAuthDrive
-      ? 'Google Drive auth: OAuth2 (akun user aktif — upload file didukung).'
-      : 'Google Drive auth: Service Account (peringatan: kuota upload Drive 0 byte; isi GOOGLE_OAUTH_* di .env untuk upload).'
+    `Google Dual-Account Router: acc1 (${acc1Cfg.hasOAuth ? 'OAuth2 aktif' : 'Service Account/belum lengkap'}), acc2 (${acc2Cfg.hasOAuth ? 'OAuth2 aktif' : 'belum dikonfigurasi'}).`
   );
 
   startKeepAliveServer({ isWaConnected: () => isWaConnected });
@@ -513,6 +667,33 @@ async function bootstrap() {
         participantsCount: Array.isArray(group.participants) ? group.participants.length : 0,
       }))
       .sort((a, b) => a.subject.localeCompare(b.subject));
+  });
+
+  setWaMessageHandlers({
+    sendMessage: async ({ targetJid, text }) => {
+      if (!activeSock || !isWaConnected) {
+        throw new Error('WhatsApp belum terhubung.');
+      }
+      const sent = await activeSock.sendMessage(targetJid, { text });
+      await recordSentMessage({ key: sent?.key, text });
+      return sent;
+    },
+    editMessage: async ({ key, text }) => {
+      if (!activeSock || !isWaConnected) {
+        throw new Error('WhatsApp belum terhubung.');
+      }
+      const sent = await activeSock.sendMessage(key.remoteJid, { text, edit: key });
+      await updateSentMessageText(key.id, key.remoteJid, text);
+      return sent;
+    },
+    deleteMessage: async ({ key }) => {
+      if (!activeSock || !isWaConnected) {
+        throw new Error('WhatsApp belum terhubung.');
+      }
+      const sent = await activeSock.sendMessage(key.remoteJid, { delete: key });
+      await removeSentMessage(key.id, key.remoteJid);
+      return sent;
+    },
   });
 
   await ensureSuperAdminSeeded();
